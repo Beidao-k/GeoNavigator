@@ -290,29 +290,46 @@ class MemoryManager:
 
     def store_sop(self, url_pattern: str, intent: str,
                   guide_text: str,
-                  source: str = "auto_distill") -> Dict[str, Any]:
+                  source: str = "auto_distill",
+                  confidence: Optional[float] = None,
+                  priority: Optional[int] = None,
+                  interface_signature: str = "") -> Dict[str, Any]:
         """
-        存储或更新一条文本 SOP (自然语言操作指南)。
+        Store or update a text SOP.
 
-        Args:
-            url_pattern:    URL 匹配模式, 如 "urs.earthdata.nasa.gov/*"
-            intent:         一句话描述意图, 如 "EarthData 登录并下载数据"
-            guide_text:     LLM 提炼的自然语言操作指南文本
-            source:         来源标记 — "auto_distill" / "manual"
-
-        Returns:
-            {"success": True, "action": "created|updated", "key": "sop_xxx"}
+        SOP memory is structured JSON, not a flat note. Metadata is used for
+        conflict resolution: source/priority/confidence decide retrieval order,
+        while success/failure counters allow stale web-interface knowledge to be
+        demoted without deleting the original record.
         """
-        # key 使用域名做主键, 保证同一站点只有一份 SOP (可覆盖升级)
         domain_key = self._url_pattern_to_key(url_pattern)
         sop_key = f"sop_{domain_key}"
+        now = datetime.now().isoformat()
+        version = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+        existing = None
+        if sop_key in self.memories:
+            existing = self._parse_sop_json(self.memories[sop_key].get("value", ""))
+
+        if confidence is None:
+            confidence = 0.95 if source in ("expert", "manual") else 0.70
+        if priority is None:
+            priority = 90 if source in ("expert", "manual") else 50
 
         sop_value = json.dumps({
             "url_pattern": url_pattern,
             "intent": intent,
             "guide_text": guide_text,
             "source": source,
-            "version": datetime.now().strftime("%Y%m%d_%H%M%S"),
+            "priority": priority,
+            "confidence": float(confidence),
+            "version": version,
+            "created_at": existing.get("created_at", now) if existing else now,
+            "last_verified": now,
+            "success_count": int(existing.get("success_count", 0)) if existing else 0,
+            "failure_count": 0,
+            "stale": False,
+            "interface_signature": interface_signature or (existing.get("interface_signature", "") if existing else ""),
         }, ensure_ascii=False)
 
         is_update = sop_key in self.memories
@@ -323,7 +340,7 @@ class MemoryManager:
         )
 
         action = "updated" if is_update else "created"
-        print(f"{'🔄' if is_update else '✨'} [SOP] {action}: {sop_key} — {intent}")
+        print(f"[SOP] {action}: {sop_key} - {intent}")
         return {**result, "action": action, "key": sop_key}
 
     def get_sop_for_url(self, current_url: str) -> Optional[Dict[str, Any]]:
@@ -354,14 +371,26 @@ class MemoryManager:
             if not url_pattern:
                 continue
 
-            score = self._match_url_pattern(current_url, url_pattern)
+            match_score = self._match_url_pattern(current_url, url_pattern)
+            if match_score <= 0:
+                continue
+
+            priority = float(sop_data.get("priority", 50))
+            confidence = float(sop_data.get("confidence", 0.7))
+            failure_count = int(sop_data.get("failure_count", 0))
+            success_count = int(sop_data.get("success_count", 0))
+            stale_penalty = 80 if sop_data.get("stale") else 0
+            source_bonus = 25 if sop_data.get("source") in ("expert", "manual") else 0
+            score = match_score + priority + (confidence * 20) + source_bonus + min(success_count, 5) - (failure_count * 15) - stale_penalty
 
             if score > best_score:
                 best_score = score
                 best_match = {
                     **sop_data,
                     "memory_key": key,
-                    "match_score": score,
+                    "match_score": match_score,
+                    "retrieval_score": score,
+                    "conflict_policy": "live_dom > expert/manual SOP > distilled SOP; stale/failing SOPs are demoted",
                 }
 
         if best_match:
@@ -371,11 +400,48 @@ class MemoryManager:
                     self.memories[mem_key].get("access_count", 0) + 1
                 self.memories[mem_key]["last_accessed"] = datetime.now().isoformat()
                 self._save()
-            print(f"🎯 [SOP] 文本指南匹配成功: {best_match.get('url_pattern')} "
+            print(f"[SOP] matched: {best_match.get('url_pattern')} "
                   f"(score={best_score}, intent={best_match.get('intent', '?')})")
             return best_match
 
         return None
+
+    def mark_sop_result(self, memory_key: str, success: bool,
+                        interface_signature: str = "",
+                        note: str = "") -> Dict[str, Any]:
+        """Record runtime feedback for a matched SOP.
+
+        Repeated failures mark an SOP stale so current DOM exploration and other
+        memories can take precedence after a provider interface changes.
+        """
+        if memory_key not in self.memories:
+            return {"success": False, "error": f"SOP not found: {memory_key}"}
+        entry = self.memories[memory_key]
+        sop_data = self._parse_sop_json(entry.get("value", ""))
+        if not sop_data:
+            return {"success": False, "error": f"Invalid SOP value: {memory_key}"}
+
+        now = datetime.now().isoformat()
+        if success:
+            sop_data["success_count"] = int(sop_data.get("success_count", 0)) + 1
+            sop_data["failure_count"] = 0
+            sop_data["stale"] = False
+            sop_data["last_verified"] = now
+            if interface_signature:
+                sop_data["interface_signature"] = interface_signature
+        else:
+            sop_data["failure_count"] = int(sop_data.get("failure_count", 0)) + 1
+            sop_data["last_failed"] = now
+            if note:
+                sop_data["last_failure_note"] = note[:500]
+            if sop_data["failure_count"] >= 2:
+                sop_data["stale"] = True
+                sop_data["confidence"] = max(0.1, float(sop_data.get("confidence", 0.7)) - 0.2)
+
+        entry["value"] = json.dumps(sop_data, ensure_ascii=False)
+        entry["updated_at"] = now
+        self._save()
+        return {"success": True, "memory_key": memory_key, "sop_success": success, "stale": sop_data.get("stale", False)}
 
     def list_sops(self) -> List[Dict[str, Any]]:
         """列出所有已存储的 SOP 文本指南"""
@@ -395,6 +461,12 @@ class MemoryManager:
                     "guide_length": len(guide_text),
                     "source": parsed.get("source", "unknown"),
                     "version": parsed.get("version", ""),
+                    "priority": parsed.get("priority", 50),
+                    "confidence": parsed.get("confidence", 0.7),
+                    "success_count": parsed.get("success_count", 0),
+                    "failure_count": parsed.get("failure_count", 0),
+                    "stale": parsed.get("stale", False),
+                    "last_verified": parsed.get("last_verified", ""),
                     "access_count": entry.get("access_count", 0),
                     "last_accessed": entry.get("last_accessed", ""),
                 })

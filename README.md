@@ -248,9 +248,9 @@ browser(action="scroll", direction="down", amount=500)
 
 智能体会将凭证以 `key="earthdata.nasa.gov_credential"` 存入长期记忆，下次访问 NASA 相关网站时自动调取。
 
-**SOP 自动提炼**：任务成功完成后，系统自动将本次操作轨迹提炼为自然语言操作指南，存入 `geonavigator_memory.json`，并在下次访问同一域名时注入提示词。
+**SOP 自动提炼**：任务成功完成后，系统自动将本次操作轨迹提炼为自然语言操作指南，存入 `geoagent_memory.json`，并在下次访问同一域名时注入提示词。仓库提供空模板 `geoagent_memory.example.json`；实际记忆文件可能包含凭证，因此不会提交到 Git。
 
-人工专家 SOP 文件格式为 `{域名}.txt`，放置于项目根目录，优先级高于自动提炼的历史经验指南。
+人工专家 SOP 采用 `sops/{域名}.md` 文件，优先级高于自动提炼的历史经验指南。仓库已提供 NASA Earthdata Search、TPDC、GsCloud、ScienceDB、GADM、WorldClim 和 Natural Earth 七个实验平台的专家经验文件。
 
 ---
 
@@ -265,6 +265,12 @@ agent.som_enabled = False      # 关闭空间感知 DOM（不生成 position/con
 agent.memory_enabled = False   # 关闭凭证与 SOP 记忆（memory_store/recall 不可用）
 agent.sop_enabled = False      # 关闭 SOP 注入（不加载人工专家规范和历史经验指南）
 ```
+
+---
+
+## 运行时安全边界
+
+`exec` 工具默认关闭。启用后，Python 数据验证命令仅在一次性 Docker/Podman 容器中运行，不会回退到宿主机 Shell。容器默认断网、使用非 root 用户和只读根文件系统，仅挂载当前任务目录，并限制 CPU、内存、进程数和执行时间。构建镜像与配置方法见 [sandbox/README.md](sandbox/README.md)。
 
 ---
 

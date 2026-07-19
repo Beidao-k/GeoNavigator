@@ -1,4 +1,5 @@
 import os
+import hashlib
 import json
 from urllib.parse import urlparse
 from typing import Dict, Any, Optional
@@ -31,12 +32,25 @@ class BrowserToolRouter:
         self._sop_matched: bool = False              # 本次会话中是否匹配到了文本 SOP
         self._sop_target_url: str = ""               # 首次 navigate 的目标 URL (用于提炼时确定 url_pattern)
         self._sop_match_reason: str = ""             # "matched" / "no_sop_found"
+        self._matched_sop_key: str = ""
         self._navigate_timestamp: str = ""           # navigate 时间戳 (用于导出 action trace)
+        self._last_context_injection_key: str = ""
+        self._last_context_injection_signature: str = ""
 
     def _is_sop_enabled(self) -> bool:
         if self._sop_enabled_fn:
             return self._sop_enabled_fn()
         return True
+
+    @staticmethod
+    def _site_injection_key(url: str) -> str:
+        try:
+            host = urlparse(url).netloc or url
+            if host.startswith("www."):
+                host = host[4:]
+            return host.replace(".", "_").replace(":", "_") or "unknown_site"
+        except Exception:
+            return "unknown_site"
 
     def _get_sop_for_url(self, url: str) -> str:
         """根据 URL 域名查找匹配的 SOP 提示词文件
@@ -190,46 +204,81 @@ class BrowserToolRouter:
         return result
 
     def _inject_sop_and_credentials(self, result: Dict, url: str):
-        """统一的 SOP + 凭证注入方法，navigate 和 snapshot 都会调用。
-        ★ v8.0: 同时查找两种 SOP 来源并合并注入:
-          1. 人工专家 SOP — sops/ 目录下的 .md 文件 (按域名命名)
-          2. 自动提炼 SOP — 记忆库中的 guide_text (由 LLM 从成功轨迹提炼)
-        两者共存时合并展示，人工专家 SOP 优先级更高排在前面。
+        """Inject SOP/credential context once per site/signature.
+
+        Repeated navigate/snapshot calls on the same site only receive a short
+        marker, preventing the full SOP and credentials from being copied into
+        every browser round.
         """
         if not url:
             return
 
-        # ——— 凭证查找 ———
+        site_key = self._site_injection_key(url)
         cred_result = self._try_recall_credentials_for_url(url)
-        if cred_result.get("found"):
-            result["stored_credentials_found"] = True
-            result["credentials_hint"] = cred_result["hint"]
-            result["credentials"] = cred_result["credentials"]
 
-        # ——— SOP 查找: 两种来源 ———
         sop_parts = []
         hints = []
 
-        # 来源1: 人工专家 SOP (sops/*.md 文件)
         expert_sop = self._get_sop_for_url(url)
         if expert_sop:
-            sop_parts.append(f"【人工专家操作规范】\n{expert_sop}")
-            hints.append("检测到本站人工专家操作规范，请严格遵循其中的步骤指示")
+            sop_parts.append(f"[Expert SOP]\n{expert_sop}")
+            hints.append("Expert SOP is available and should be followed first")
 
-        # 来源2: 自动提炼 SOP (记忆库 guide_text)
         if self._is_sop_enabled() and self.memory:
             sop_data = self.memory.get_sop_for_url(url)
             if sop_data:
                 guide_text = sop_data.get("guide_text", "")
                 intent = sop_data.get("intent", "")
                 if guide_text:
-                    sop_parts.append(f"【历史经验操作指南 — {intent}】\n{guide_text}")
-                    hints.append(f"检测到本站历史经验操作指南 ({intent})，可作为操作参考")
+                    sop_parts.append(f"[Distilled SOP - {intent}]\n{guide_text}")
+                    hints.append(f"Distilled SOP is available for this site ({intent})")
 
-        # ——— 合并注入 ———
+        signature = json.dumps({
+            "site": site_key,
+            "sop": sop_parts,
+            "credentials": [
+                {
+                    "key": c.get("key", ""),
+                    "value_hash": hashlib.sha256(
+                        str(c.get("value", "")).encode("utf-8")
+                    ).hexdigest(),
+                }
+                for c in cred_result.get("credentials", [])
+            ] if cred_result.get("found") else [],
+        }, ensure_ascii=False, sort_keys=True)
+        already_injected = (
+            self._last_context_injection_key == site_key
+            and self._last_context_injection_signature == signature
+        )
+
+        if already_injected:
+            if sop_parts:
+                result["site_operation_guide"] = f"SOP already injected: {site_key}"
+            if cred_result.get("found"):
+                result["credentials_hint"] = f"Credentials already injected: {site_key}"
+            return
+
+        self._last_context_injection_key = site_key
+        self._last_context_injection_signature = signature
+
+        if cred_result.get("found"):
+            result["stored_credentials_found"] = True
+            result["credentials_hint"] = cred_result["hint"]
+            result["credentials"] = cred_result["credentials"]
+
         if sop_parts:
-            result["site_operation_guide"] = "\n\n---\n\n".join(sop_parts)
-            result["_hint"] = "。".join(hints) + "。"
+            conflict_policy = (
+                "[Experience Conflict Policy]\n"
+                "Treat the current Spatial-Aware DOM/snapshot as the ground truth. "
+                "Expert experience has priority over distilled experience, but both "
+                "must be checked against the live page. If an experience step conflicts "
+                "with the current DOM, re-snapshot, replan, and follow the live interface "
+                "instead of forcing the historical procedure."
+            )
+            result["site_operation_guide"] = "\n\n---\n\n".join(
+                [conflict_policy] + sop_parts
+            )
+            result["_hint"] = "; ".join(hints) + "."
 
     # ==================== Action 处理器 ====================
 
@@ -246,7 +295,7 @@ class BrowserToolRouter:
 
         result = await self.browser.navigate(
             url=args.get("url", ""),
-            wait_until=args.get("wait_until", "load"),
+            wait_until=args.get("wait_until", "domcontentloaded"),
             timeout=args.get("timeout", 60000),
             new_tab=args.get("new_tab", False),
         )
@@ -266,9 +315,11 @@ class BrowserToolRouter:
                 if sop_data and sop_data.get("guide_text"):
                     self._sop_matched = True
                     self._sop_match_reason = "matched"
+                    self._matched_sop_key = sop_data.get("memory_key", "")
                 else:
                     self._sop_matched = False
                     self._sop_match_reason = "no_sop_found"
+                    self._matched_sop_key = ""
                 self._sop_target_url = url
             # 后续 navigate 不再覆盖以上三个状态字段
 

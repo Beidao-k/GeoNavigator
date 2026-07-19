@@ -1,0 +1,36 @@
+# 忽略敏感的环境变量
+.env
+.env.*
+
+# 忽略本地生成的记忆数据
+geoagent_memory.json
+
+# (如果你前面也清除了 memory.py 的缓存，把这行也加上)
+# 忽略日志和本地运行产生的输出文件
+*.log
+dom_pipeline_output/
+dom_results/
+downloads/
+workspace/
+geo_vector_db/
+.gradio/
+geonavigator_error.log
+output_traditional_dom.html
+dom_results/
+# Python and test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local manuscript and rendering artifacts
+/*.docx
+/current_manuscript_extract/
+/docx_extracted*/
+/docx_*render*/
+/review_revision_render/
+/render_tmp*/
+/tmp_docx/
+/.tmp_docx_render/
+/extract_docx_text.py
+/update_manual_comparison_section.py
+!.env.example

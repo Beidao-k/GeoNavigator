@@ -1,4 +1,4 @@
-import os, sys, json, asyncio
+import os, sys, json, asyncio, html
 from pathlib import Path
 from datetime import datetime
 from typing import Optional
@@ -14,7 +14,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 import gradio as gr
 from agent import (
     GeoNavigator, AgentConfig, SYSTEM_PROMPT,
-    MODEL_REGISTRY, get_provider_choices, parse_provider_choice, get_available_providers
+    MODEL_REGISTRY, get_provider_choices, parse_provider_choice, get_available_providers,
+    extract_reasoning_content, reasoning_request_kwargs
 )
 from tool_schemas import TOOLS_SCHEMA
 
@@ -132,7 +133,7 @@ def do_test_proxy():
             pw = await async_playwright().start()
             br = await pw.chromium.launch(
                 headless=True,
-                args=['--no-sandbox', f'--proxy-server={proxy}', '--ignore-certificate-errors'],
+                args=[f'--proxy-server={proxy}', '--ignore-certificate-errors'],
             )
             ctx = await br.new_context(ignore_https_errors=True)
             page = await ctx.new_page()
@@ -232,27 +233,34 @@ THINKING_ANIM = (
 
 
 def _think_html(steps, expanded=False):
-    if not steps: return ""
-    tc = len([s for s in steps if "🔧" in s])
+    if not steps:
+        return ""
+    tool_count = len([s for s in steps if "🔧" in str(s)])
+    has_reasoning = any(str(s).startswith("🧠") for s in steps)
     tag = "open" if expanded else ""
     parts = []
-    for s in steps:
-        if "🔧" in s:
-            parts.append(f'<div style="padding:3px 0;color:#2563eb;font-size:0.85em;">{s}</div>')
-        elif "❌" in s:
-            parts.append(f'<div style="padding:2px 0 2px 18px;color:#dc2626;font-size:0.83em;">{s}</div>')
-        elif "✅" in s or "🌐" in s:
-            parts.append(f'<div style="padding:2px 0 2px 18px;color:#16a34a;font-size:0.83em;">{s}</div>')
+    for step in steps:
+        raw = str(step)
+        safe = html.escape(raw).replace("\n", "<br>")
+        if raw.startswith("🧠"):
+            style = "padding:5px 0;color:#475569;font-size:0.85em;line-height:1.55;"
+        elif "🔧" in raw:
+            style = "padding:3px 0;color:#2563eb;font-size:0.85em;"
+        elif "❌" in raw:
+            style = "padding:2px 0 2px 18px;color:#dc2626;font-size:0.83em;"
+        elif "✅" in raw or "🌐" in raw:
+            style = "padding:2px 0 2px 18px;color:#16a34a;font-size:0.83em;"
         else:
-            parts.append(f'<div style="padding:2px 0 2px 18px;color:#666;font-size:0.83em;">{s}</div>')
+            style = "padding:2px 0 2px 18px;color:#666;font-size:0.83em;"
+        parts.append(f'<div style="{style}">{safe}</div>')
     body = "\n".join(parts)
+    label = "推理与工具调用过程" if has_reasoning else "工具调用过程"
     return (
         f'<details {tag} style="background:#f0f5ff;border:1px solid #d0d9e8;'
         f'border-radius:8px;padding:8px 14px;margin:8px 0;">'
         f'<summary style="cursor:pointer;font-weight:600;color:#3b82f6;font-size:0.88em;">'
-        f'🔧 工具调用过程 ({tc} 步)</summary>{body}</details>'
+        f'🔧 {label} ({tool_count} 步)</summary>{body}</details>'
     )
-
 
 # ============== 核心对话 ==============
 
@@ -300,6 +308,16 @@ async def chat_process(saved_message, history):
 
         while rounds < cfg.max_tool_rounds:
             rounds += 1
+            remaining_rounds = cfg.max_tool_rounds - rounds
+            if remaining_rounds <= 5 and not agent._step_budget_warning_sent:
+                agent.messages.append({
+                    "role": "user",
+                    "content": (
+                        f"[执行监测: STEP_BUDGET_LOW] 仅剩 {remaining_rounds} 个工具轮次。"
+                        "请核对当前目标、已完成节点和阻塞原因；停止重复操作，必要时改用其他路径。"
+                    ),
+                })
+                agent._step_budget_warning_sent = True
 
             agent._trim_messages_safely()
 
@@ -308,9 +326,17 @@ async def chat_process(saved_message, history):
                     model=cfg.model, messages=agent.messages,
                     tools=TOOLS_SCHEMA, max_tokens=cfg.max_tokens,
                     temperature=cfg.temperature, stream=False,
+                    **reasoning_request_kwargs(cfg),
                 )
                 m = resp.choices[0].message
                 content = m.content or ""
+                reasoning = extract_reasoning_content(m)
+                if reasoning:
+                    agent._record_reasoning(reasoning)
+                    preview = reasoning
+                    if len(preview) > 4000:
+                        preview = preview[:4000] + "\n[推理内容已截断，完整内容保存在 reasoning_trace]"
+                    thinking.append(f"🧠 [{cfg.model_provider.name} 推理]\n{preview}")
                 tc_list = []
                 if m.tool_calls:
                     for tc in m.tool_calls:
@@ -318,7 +344,8 @@ async def chat_process(saved_message, history):
                                         "function": {"name": tc.function.name,
                                                      "arguments": tc.function.arguments}})
                 asst = {"role": "assistant", "content": content or ""}
-                if tc_list: asst["tool_calls"] = tc_list
+                if tc_list:
+                    asst["tool_calls"] = tc_list
                 if hasattr(resp, "usage") and resp.usage:
                     agent.stats["tokens_used"] += resp.usage.total_tokens
             except Exception as e:
@@ -378,6 +405,8 @@ async def chat_process(saved_message, history):
                     res = json.dumps({"success": False, "error": str(e)}, ensure_ascii=False)
                     agent.tool_executor.short_memory.add("error", {"tool": tn, "message": str(e)[:200]})
 
+                res = await agent._monitor_and_recover(tn, ta, res)
+
                 rd = agent._format_tool_result(res, tn)
                 thinking.append(f"  └─ {rd}")
 
@@ -407,7 +436,14 @@ async def chat_process(saved_message, history):
                         pass
 
                 slimmed_res = agent._slim_result(res)
-                agent.messages.append({"role": "tool", "tool_call_id": tc["id"], "content": slimmed_res})
+                agent.messages.append({
+                    "role": "tool",
+                    "tool_call_id": tc["id"],
+                    "content": slimmed_res,
+                })
+
+                if tn == "browser":
+                    agent._drop_historical_dom_results()
 
                 agent._check_progress(tn, res, ta)
                 agent._extract_vision_payload(res, tn, ta)
@@ -435,6 +471,7 @@ async def chat_process(saved_message, history):
                         pass
                     break
 
+
             if tc_list:
                 tool_names = [tc.get("function", {}).get("name", "") for tc in tc_list]
                 if any(tn == "browser" for tn in tool_names):
@@ -446,7 +483,7 @@ async def chat_process(saved_message, history):
                     )
                     if getattr(agent, "som_enabled", True):
                         text_inject += (
-                            f"\n★ 每个元素包含以下 空间感知DOM 字段:"
+                            f"\n★ 每个元素包含以下 Text-SoM 字段:"
                             f"\n  - position: '(x,y) 宽x高' 表示元素在页面上的像素坐标和尺寸"
                             f"\n  - context: 元素所在区域 (dialog=弹窗, nav=导航, form=表单, header=头部)"
                             f"\n  - has_bg: 有醒目背景色的按钮 (通常是主操作按钮)"
@@ -481,7 +518,7 @@ async def chat_process(saved_message, history):
 
         if rounds >= cfg.max_tool_rounds and tc_list:
             agent.messages.append({"role": "user",
-                                   "content": "[系统提示:工具轮数已达上限,请直接做任务总结。]"})
+                                   "content": "[执行诊断: STEP_BUDGET_EXHAUSTED] 工具轮数已达上限，请总结当前完成状态和阻塞原因。"})
             try:
                 sr = await agent.async_client.chat.completions.create(
                     model=cfg.model, messages=agent.messages,
@@ -507,16 +544,10 @@ async def chat_process(saved_message, history):
             full = err
         thinking.append(err)
 
-    # ★ 修复：组装最终消息，防止空内容导致前端不渲染
     final = ""
     if thinking:
         final = _think_html(thinking, expanded=False) + "\n\n"
     final += full
-
-    # ★ 修复：空内容保护，Gradio 遇到空字符串消息会跳过渲染
-    if not final.strip():
-        final = "✅ 任务已完成。"
-
     if history:
         history[-1] = {"role": "assistant", "content": final}
 
@@ -527,8 +558,6 @@ async def chat_process(saved_message, history):
         pass
 
     yield history, get_status()
-
-
 # ============== 下载管理面板 ==============
 
 def _fmt_size(size_bytes: int) -> str:
@@ -600,14 +629,17 @@ def get_download_panel():
         lines.append('*暂无下载文件*')
         return "\n".join(lines)
 
-    lines.append('<div style="font-weight:600;margin:8px 0 4px 0;">📁 文件管理</div>')
+    # 【修改点 1】: 文件管理后面显示当前下载目录地址
+    lines.append(f'<div style="font-weight:600;margin:8px 0 4px 0;">📁 文件管理 <span style="font-size:0.8em;font-weight:normal;color:#64748b;">({downloads_dir.absolute()})</span></div>')
 
     for d in dirs:
+        # 非截图文件（用于显示下载成果）
         sub_files = sorted(
             [f for f in d.rglob("*") if f.is_file() and not f.name.startswith('.')
              and "screenshots" not in str(f.relative_to(d))],
             key=lambda x: x.stat().st_mtime, reverse=True
         )
+        # 截图文件单独统计
         shot_files = sorted(
             [f for f in d.rglob("*") if f.is_file()
              and "screenshots" in str(f.relative_to(d))],
@@ -652,16 +684,18 @@ def get_download_panel():
             try:
                 sf_size = _fmt_size(sf.stat().st_size)
                 rel = sf.relative_to(d)
+                # 【修改点 2】: 文件夹内的每个文件后面追加绝对地址 sf.absolute()
                 if len(rel.parts) > 1:
-                    lines.append(f'<div style="color:#64748b;">📄 <code>{rel}</code> — {sf_size}</div>')
+                    lines.append(f'<div style="color:#64748b;">📄 <code>{rel}</code> — {sf_size} <span style="color:#94a3b8;">({sf.absolute()})</span></div>')
                 else:
-                    lines.append(f'<div style="color:#334155;">📄 <code>{sf.name}</code> — {sf_size}</div>')
+                    lines.append(f'<div style="color:#334155;">📄 <code>{sf.name}</code> — {sf_size} <span style="color:#94a3b8;">({sf.absolute()})</span></div>')
             except Exception:
                 pass
 
         if len(sub_files) > 20:
             lines.append(f'<div style="color:#94a3b8;">… 还有 {len(sub_files) - 20} 个文件</div>')
 
+        # 截图子目录摘要
         if shot_files:
             latest_shot = shot_files[0].name
             shot_size = _fmt_size(sum(f.stat().st_size for f in shot_files))
@@ -675,12 +709,12 @@ def get_download_panel():
 
     for f in loose_files:
         try:
-            lines.append(f'<div style="font-size:0.85em;margin:2px 0;">📄 <code>{f.name}</code> — {_fmt_size(f.stat().st_size)}</div>')
+            # 【修改点 3】: 根目录下的独立文件后面追加绝对地址 f.absolute()
+            lines.append(f'<div style="font-size:0.85em;margin:2px 0;">📄 <code>{f.name}</code> — {_fmt_size(f.stat().st_size)} <span style="color:#94a3b8;">({f.absolute()})</span></div>')
         except Exception:
             pass
 
     return "\n".join(lines)
-
 
 # ============== 侧边栏状态 ==============
 
@@ -692,10 +726,9 @@ def get_status():
     p = a.config.model_provider
 
     lines = [
-        f"🤖 模型: **{p.name}**",
-        f"🕐 时间: {now.strftime('%Y-%m-%d %H:%M')} {wd[now.weekday()]}",
-        f"🔧 工具: **{s['tool_calls']}** 次",
-        f"📥 下载: **{s['downloads']}** 个",
+        f"🤖 **{p.name}** (`{p.model}`)",
+        f"🕐 {now.strftime('%Y-%m-%d %H:%M')} {wd[now.weekday()]}",
+        f"🔧 工具: **{s['tool_calls']}**　📥 下载: **{s['downloads']}**　🛠 恢复: **{s.get('recovery_events', 0)}**",
     ]
 
     est_tokens = s.get("estimated_tokens", 0)
@@ -704,16 +737,13 @@ def get_status():
         usage_pct = min(100, round(est_tokens / budget * 100))
         bar_filled = usage_pct // 10
         bar = '█' * bar_filled + '░' * (10 - bar_filled)
-        if usage_pct >= 80:
-            color_hint = "🔴"
-        elif usage_pct >= 50:
-            color_hint = "🟡"
-        else:
-            color_hint = "🟢"
-        lines.append(f"📊 Token: **{est_tokens // 1000}K** / {budget // 1000}K")
-        lines.append(f"📈 进度: `{bar}` {usage_pct}% {color_hint}")
+        if usage_pct >= 80: color_hint = "🔴"
+        elif usage_pct >= 50: color_hint = "🟡"
+        else: color_hint = "🟢"
+        lines.append(f"📊 Token: **{est_tokens // 1000}K**/{budget // 1000}K "
+                      f"`{bar}` {usage_pct}% {color_hint}")
     elif budget > 0:
-        lines.append(f"📊 Token: 0 / {budget // 1000}K 🟢")
+        lines.append(f"📊 Token: 0/{budget // 1000}K 🟢")
 
     msg_count = s.get("message_count", 0)
     if msg_count > 0:
@@ -736,12 +766,12 @@ def get_status():
     # ★★★ 模块设置状态 ★★★
     agent = get_agent()
     modules_off = []
-    if not getattr(agent, "som_enabled", True): modules_off.append("空间感知DOM=OFF")
+    if not getattr(agent, "som_enabled", True): modules_off.append("TextSoM=OFF")
     if not getattr(agent, "sop_enabled", True): modules_off.append("SOP=OFF")
+    if not getattr(agent, "container_enabled", False): modules_off.append("容器验证=OFF")
     if modules_off:
         lines.append("⚙️ 模块: **" + ", ".join(modules_off) + "**")
-
-    return "\n\n".join(lines)
+    return "\n".join(lines)
 
 
 def do_clear():
@@ -761,7 +791,7 @@ def do_toggle_som(enabled: bool):
     agent.som_enabled = enabled
     agent._sync_ablation_to_executor()
     status = "✅ 已启用" if enabled else "❌ 已关闭"
-    print(f"⚙️ [模块] 空间感知DOM 空间字段: {status}")
+    print(f"⚙️ [模块] Text-SoM 空间字段: {status}")
     return get_status()
 
 
@@ -771,7 +801,7 @@ def do_toggle_sop(enabled: bool):
     agent._sync_ablation_to_executor()
     agent._refresh_system_prompt()
     status = "✅ 已启用" if enabled else "❌ 已关闭"
-    print(f"⚙️ [模块] SOP (专家规范+经验提炼): {status}")
+    print(f"⚙️ [模块] SOP (人工+自愈): {status}")
     return get_status()
 
 
@@ -783,6 +813,16 @@ def do_toggle_auto_screenshot(enabled: bool):
         agent.tool_executor.browser_router._screenshot_counter = 0
     status = "✅ 已启用" if enabled else "❌ 已关闭"
     print(f"⚙️ [模块] 自动截图: {status}")
+    return get_status()
+
+
+def do_toggle_container(enabled: bool):
+    agent = get_agent()
+    agent.set_container_enabled(enabled)
+    status = "✅ 已启用" if enabled else "❌ 已关闭"
+    print(f"⚙️ [模块] 容器脚本验证: {status}")
+    if enabled:
+        print("   需要已安装并启动 Docker 或 Podman；运行时不可用时任务仍可使用内置格式验证。")
     return get_status()
 
 
@@ -884,28 +924,35 @@ with gr.Blocks(title="GeoNavigator 🌍") as demo:
                 "</small>"
             )
 
+
         with gr.Accordion("⚙️ 模块设置", open=False):
             gr.Markdown(
                 "<small>独立控制各子系统的开关。"
                 "凭证记忆永远可用，不可关闭。</small>"
             )
             som_toggle = gr.Checkbox(
-                label="空间感知DOM 空间字段",
+                label="Text-SoM 空间字段",
                 value=True,
                 interactive=True,
                 info="关闭后不生成position/context/has_bg等空间语义字段",
             )
             sop_toggle = gr.Checkbox(
-                label="SOP 系统 (专家规范 + 经验提炼)",
+                label="SOP 系统 (人工 + 自愈)",
                 value=True,
                 interactive=True,
-                info="关闭后不加载 sops/ 人工专家规范、不注入历史经验指南、不自动提炼 SOP",
+                info="关闭后不加载 sops/ 操作指南、不执行 System1 回放、不自动演化 SOP",
             )
             auto_screenshot_toggle = gr.Checkbox(
                 label="📸 自动截图",
                 value=False,
                 interactive=True,
                 info="每次浏览器动作后自动保存截图到 downloads/<任务>/screenshots/",
+            )
+            container_toggle = gr.Checkbox(
+                label="容器脚本验证 (Docker/Podman)",
+                value=getattr(get_agent(), "container_enabled", False),
+                interactive=True,
+                info="默认关闭。开启后允许在隔离容器中运行自定义验证脚本；关闭时仍可使用内置格式验证。",
             )
 
         with gr.Accordion("📊 状态", open=True):
@@ -958,6 +1005,7 @@ with gr.Blocks(title="GeoNavigator 🌍") as demo:
         som_toggle.change(fn=do_toggle_som, inputs=[som_toggle], outputs=[status_md])
         sop_toggle.change(fn=do_toggle_sop, inputs=[sop_toggle], outputs=[status_md])
         auto_screenshot_toggle.change(fn=do_toggle_auto_screenshot, inputs=[auto_screenshot_toggle], outputs=[status_md])
+        container_toggle.change(fn=do_toggle_container, inputs=[container_toggle], outputs=[status_md])
 
         send_btn.click(
             fn=user_submit, inputs=[msg, chatbot], outputs=[msg, saved_msg, chatbot]
@@ -985,5 +1033,5 @@ if __name__ == "__main__":
     host = os.environ.get("GEOAGENT_UI_HOST", "127.0.0.1")
     port = int(os.environ.get("GEOAGENT_UI_PORT", "7860"))
     demo.queue()
-    demo.launch(server_name=host, server_port=port, share=True,
+    demo.launch(server_name=host, server_port=port, share=False,
                 show_error=True, css=CUSTOM_CSS)

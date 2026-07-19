@@ -2,6 +2,7 @@ import json
 import re
 import os
 import asyncio
+import hashlib
 from pathlib import Path
 from datetime import datetime
 from typing import Dict, Any, Optional, List, Tuple
@@ -35,6 +36,10 @@ class BrowserManager:
         self._new_pages_since_last_action: List[Any] = []
         self._on_download_complete_callback = None
 
+        # Only compact fingerprints are retained. Historical DOM payloads are
+        # never stored here.
+        self._page_state_signatures: Dict[str, str] = {}
+
         # ★ 消融实验: 空间感知DOM 开关
         self.som_enabled: bool = True
 
@@ -51,6 +56,93 @@ class BrowserManager:
                 self._active_tab_id = tid
                 return p
         return None
+
+    def _page_state_key(self, page) -> str:
+        for tab_id, candidate in self._pages.items():
+            if candidate is page:
+                return tab_id
+        return str(id(page))
+
+    @staticmethod
+    def _build_state_signature(url: str, title: str,
+                               elements: Any) -> str:
+        """Build a stable digest without retaining the page DOM."""
+        stable_elements = []
+        values = elements.values() if isinstance(elements, dict) else elements or []
+        for info in values:
+            if not isinstance(info, dict):
+                continue
+            stable_elements.append({
+                "role": info.get("role", ""),
+                "name": str(info.get("name", ""))[:160],
+                "href": str(info.get("href", ""))[:240],
+                "value": str(info.get("value", ""))[:160],
+                "checked": info.get("checked"),
+                "selected": info.get("selected"),
+                "disabled": bool(info.get("disabled", False)),
+            })
+        stable_elements.sort(
+            key=lambda item: json.dumps(item, sort_keys=True, ensure_ascii=False)
+        )
+        payload = {
+            "url": url or "",
+            "title": title or "",
+            "elements": stable_elements,
+        }
+        encoded = json.dumps(
+            payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()[:20]
+
+    async def _capture_page_state(self, page) -> Dict[str, Any]:
+        """Capture a small semantic page summary and immediately hash it."""
+        try:
+            summary = await page.evaluate(r"""() => {
+                const selectors = [
+                    'a[href]', 'button', 'input', 'select', 'textarea',
+                    '[role="button"]', '[role="link"]', '[role="dialog"]',
+                    '[role="status"]', '[role="alert"]', 'h1', 'h2', 'h3',
+                    '[contenteditable="true"]'
+                ];
+                const visible = (el) => {
+                    const s = getComputedStyle(el);
+                    const r = el.getBoundingClientRect();
+                    return s.display !== 'none' && s.visibility !== 'hidden'
+                        && r.width > 0 && r.height > 0;
+                };
+                const nodes = Array.from(document.querySelectorAll(selectors.join(',')))
+                    .filter(visible).slice(0, 180).map((el) => ({
+                        role: el.getAttribute('role') || el.tagName.toLowerCase(),
+                        name: (el.getAttribute('aria-label') || el.innerText
+                            || el.getAttribute('placeholder') || '').trim().slice(0, 160),
+                        href: (el.href || '').slice(0, 240),
+                        value: ('value' in el ? String(el.value) : '').slice(0, 160),
+                        checked: ('checked' in el ? Boolean(el.checked) : null),
+                        selected: ('selected' in el ? Boolean(el.selected) : null),
+                        disabled: Boolean(el.disabled),
+                    }));
+                return {url: location.href, title: document.title, elements: nodes};
+            }""")
+            signature = self._build_state_signature(
+                summary.get("url", page.url), summary.get("title", ""),
+                summary.get("elements", []),
+            )
+            return {
+                "url": summary.get("url", page.url),
+                "title": summary.get("title", ""),
+                "signature": signature,
+            }
+        except Exception:
+            title = ""
+            try:
+                title = await page.title()
+            except Exception:
+                pass
+            return {
+                "url": page.url,
+                "title": title,
+                "signature": self._build_state_signature(page.url, title, []),
+            }
 
     def set_proxy(self, proxy_url: Optional[str]):
         old = self._proxy_url
@@ -73,7 +165,6 @@ class BrowserManager:
         self.playwright = await async_playwright().start()
 
         args = [
-            '--no-sandbox', '--disable-setuid-sandbox',
             '--disable-dev-shm-usage',
             '--disable-blink-features=AutomationControlled',
         ]
@@ -136,8 +227,14 @@ class BrowserManager:
         self._register_page(page)
         self._new_pages_since_last_action.append(page)
 
+    @staticmethod
+    def _safe_filename(filename: str, fallback: str = "download") -> str:
+        name = Path(str(filename or fallback).replace("\\", "/")).name
+        name = re.sub(r"[\x00-\x1f<>:\"|?*]", "_", name).strip(" .")
+        return name or fallback
+
     def _on_download_sync(self, download):
-        suggested = download.suggested_filename or f"dl_{datetime.now().strftime('%H%M%S')}"
+        suggested = self._safe_filename(download.suggested_filename, f"dl_{datetime.now().strftime('%H%M%S')}")
         save_dir = Path(self._download_dir_override or self.download_dir)
         save_dir.mkdir(parents=True, exist_ok=True)
         save_path = save_dir / suggested
@@ -175,6 +272,30 @@ class BrowserManager:
         ]:
             del self._pending_downloads[dl_id]
         return completed
+
+    def _has_pending_native_downloads(self) -> bool:
+        return any(
+            d.get("_download_obj") is not None and d.get("status") == "downloading"
+            for d in self._pending_downloads.values()
+        )
+
+    async def _collect_any_downloads(self, timeout_seconds: float = 30) -> List[Dict]:
+        completed = self.consume_downloads()
+        if completed:
+            return completed
+        if self._has_pending_native_downloads():
+            return await self._do_save_pending_downloads()
+        return []
+
+    @staticmethod
+    def _looks_like_download_url(url: str) -> bool:
+        lower = (url or "").lower().split("?", 1)[0]
+        return any(kw in lower for kw in [
+            "/download", "/downfile", "/getfile", "download=", "action=download",
+            "attachment", ".tar.gz", ".zip", ".tif", ".tiff", ".hdf", ".h5",
+            ".hdf5", ".nc", ".grib", ".gpkg", ".geojson", ".json", ".kmz",
+            ".kml", ".shp", ".7z", ".rar", ".gz",
+        ])
 
     # ==================== 多 Tab 与 导航 ====================
 
@@ -222,7 +343,7 @@ class BrowserManager:
             return {"success": True, "closed": "all"}
         return {"success": False, "error": f"Tab 不存在: {tab_id}"}
 
-    async def navigate(self, url: str, wait_until: str = "load",
+    async def navigate(self, url: str, wait_until: str = "domcontentloaded",
                        timeout: int = 60000, new_tab: bool = False) -> Dict[str, Any]:
         await self.ensure_browser()
         self._invalidate_refs()
@@ -250,7 +371,69 @@ class BrowserManager:
             self._attach_dialog(result)
             return result
         except Exception as e:
-            if self._proxy_url and ("ERR_CONNECTION" in str(e) or "ERR_TUNNEL" in str(e)):
+            err = str(e)
+            if "Timeout" in err:
+                try:
+                    try:
+                        await page.wait_for_load_state("domcontentloaded", timeout=5000)
+                    except Exception:
+                        pass
+                    current_url = page.url or ""
+                    if current_url and current_url != "about:blank":
+                        result = {
+                            "success": True,
+                            "url": current_url,
+                            "title": await page.title(),
+                            "status": 0,
+                            "tab_id": self._active_tab_id,
+                            "_navigation_timeout_soft": True,
+                            "message": (
+                                "Navigation timed out waiting for full page load, "
+                                "but the document is usable. Continue with snapshot."
+                            ),
+                        }
+                        self._attach_dialog(result)
+                        return result
+                except Exception:
+                    pass
+            transient_errors = (
+                "ERR_CONNECTION_CLOSED",
+                "ERR_CONNECTION_RESET",
+                "ERR_NETWORK_CHANGED",
+                "ERR_TIMED_OUT",
+                "ERR_TUNNEL_CONNECTION_FAILED",
+            )
+            if any(marker in err for marker in transient_errors):
+                last_error = err
+                for attempt in range(2):
+                    await asyncio.sleep(1.0 + attempt)
+                    try:
+                        if self._proxy_url and attempt == 0:
+                            await self.close()
+                            await self.ensure_browser()
+                            page = self.page
+                        elif page.is_closed():
+                            page = await self.context.new_page()
+                            self._active_tab_id = self._register_page(page)
+                        resp = await page.goto(
+                            url, wait_until="domcontentloaded",
+                            timeout=min(timeout, 30000),
+                        )
+                        await self._wait_for_redirect_settle(page)
+                        result = {
+                            "success": True, "url": page.url,
+                            "title": await page.title(),
+                            "status": resp.status if resp else 0,
+                            "tab_id": self._active_tab_id,
+                            "_network_retry": attempt + 1,
+                        }
+                        self._attach_dialog(result)
+                        return result
+                    except Exception as retry_error:
+                        last_error = str(retry_error)
+                return {"success": False, "error": f"??????: {last_error}"}
+
+            if self._proxy_url and ("ERR_CONNECTION" in err or "ERR_TUNNEL" in err):
                 try:
                     await self.close()
                     await self.ensure_browser()
@@ -263,8 +446,8 @@ class BrowserManager:
                         "_proxy_retry": True,
                     }
                 except Exception as e2:
-                    return {"success": False, "error": f"代理重试失败: {str(e2)}"}
-            return {"success": False, "error": f"导航失败: {str(e)}"}
+                    return {"success": False, "error": f"??????: {str(e2)}"}
+            return {"success": False, "error": f"????: {err}"}
 
     async def go_back(self) -> Dict[str, Any]:
         await self.ensure_browser()
@@ -326,7 +509,7 @@ class BrowserManager:
             elements = dom_result["elements"]
             login_detected = dom_result.get("login_form_detected", False)
 
-            # ★★★ v5.1→v7.1: 不再截图, 纯文本 + 弹窗感知配额 ★★★
+
             dialog_count = dom_result.get("dialog_element_count", 0)
             if dialog_count > 0:
                 print(f"📝 [空间感知DOM] 纯文本模式: DOM 扫描完成 "
@@ -428,6 +611,19 @@ class BrowserManager:
                 ),
             }
 
+            state_key = self._page_state_key(page)
+            state_signature = self._build_state_signature(
+                result["url"], result["title"], elements
+            )
+            previous_signature = self._page_state_signatures.get(state_key)
+            result["state_signature"] = state_signature
+            result["state_changed"] = (
+                previous_signature is None or previous_signature != state_signature
+            )
+            if previous_signature:
+                result["previous_state_signature"] = previous_signature
+            self._page_state_signatures[state_key] = state_signature
+
             # ★ v7.1: 聚焦模式提示
             if focus_mode:
                 result["focus_selector"] = focus_selector
@@ -459,8 +655,8 @@ class BrowserManager:
                 if slider_detected:
                     result["slider_captcha_detected"] = True
                     result["captcha_hint"] = (
-                        "⚠️ 检测到滑块拼图验证码！请调用: "
-                        "captcha_solve(captcha_type='slider') 来自动识别缺口并拖拽拼图完成验证。"
+                        "Slider CAPTCHA detected. Use browser(action='slide_captcha') "
+                        "or captcha_solve(captcha_type='slider') to handle it automatically."
                     )
             except Exception:
                 pass
@@ -474,7 +670,6 @@ class BrowserManager:
         try:
             script = r"""(focusSel) => {
                 const vw = window.innerWidth, vh = window.innerHeight;
-                // ★ v7.1: 如果传入了 focusSel，则限制扫描范围到该容器内
                 const scanRoot = focusSel
                     ? (document.querySelector(focusSel) || document)
                     : document;
@@ -1716,7 +1911,8 @@ class BrowserManager:
     # ==================== ★ 新 Tab 下载等待器 ★ ====================
 
     async def _wait_for_new_tab_download(self, new_pages: list,
-                                          timeout_seconds: float = 30) -> List[Dict]:
+                                          timeout_seconds: float = 30,
+                                          close_tabs: bool = True) -> List[Dict]:
         import time
         import aiohttp
         import aiofiles
@@ -1725,10 +1921,7 @@ class BrowserManager:
 
         phase1_timeout = min(15, timeout_seconds)
         while time.time() - start < phase1_timeout:
-            has_pending = any(
-                d.get("_download_obj") is not None
-                for d in self._pending_downloads.values()
-            )
+            has_pending = self._has_pending_native_downloads()
             already_completed = self.consume_downloads()
             if already_completed:
                 print(f"✅ [Phase1] 直接获取到已完成的下载")
@@ -1751,10 +1944,7 @@ class BrowserManager:
             all_closed = all(p.is_closed() for p in new_pages if p is not None)
             if all_closed:
                 await asyncio.sleep(1.0)
-                has_pending = any(
-                    d.get("_download_obj") is not None
-                    for d in self._pending_downloads.values()
-                )
+                has_pending = self._has_pending_native_downloads()
                 if has_pending:
                     break
                 completed = self.consume_downloads()
@@ -1765,10 +1955,7 @@ class BrowserManager:
 
             await asyncio.sleep(0.5)
 
-        has_pending = any(
-            d.get("_download_obj") is not None
-            for d in self._pending_downloads.values()
-        )
+        has_pending = self._has_pending_native_downloads()
 
         if has_pending:
             return await self._do_save_pending_downloads()
@@ -1788,11 +1975,7 @@ class BrowserManager:
             download_url = new_tab.url
             print(f"🔗 [Phase2] 新 Tab 最终 URL: {download_url}")
 
-            url_lower = download_url.lower()
-            is_download_url = any(kw in url_lower for kw in [
-                "/download", "/downfile", "/getfile", "download=",
-                ".tar.gz", ".zip", ".tif", ".hdf", ".nc",
-            ])
+            is_download_url = self._looks_like_download_url(download_url)
 
             if not is_download_url:
                 try:
@@ -1819,7 +2002,7 @@ class BrowserManager:
                 last_part = path_parts[-1]
                 if len(last_part) > 5 and not last_part.endswith('.html'):
                     filename = last_part
-                    if not any(filename.endswith(ext) for ext in ['.tar.gz', '.zip', '.tif', '.hdf']):
+                    if not any(filename.lower().endswith(ext) for ext in ['.tar.gz', '.zip', '.tif', '.tiff', '.hdf', '.h5', '.hdf5', '.nc', '.grib', '.gpkg', '.geojson', '.json', '.kmz', '.kml', '.shp', '.7z', '.rar', '.gz']):
                         filename += '.tar.gz'
 
             if not filename:
@@ -1858,10 +2041,11 @@ class BrowserManager:
                     if resp.status != 200:
                         body = await resp.text()
                         print(f"   ❌ 非 200 响应: {body[:200]}")
-                        try:
-                            await new_tab.close()
-                        except Exception:
-                            pass
+                        if close_tabs:
+                            try:
+                                await new_tab.close()
+                            except Exception:
+                                pass
                         return [{
                             "filename": filename,
                             "status": "failed",
@@ -1875,7 +2059,7 @@ class BrowserManager:
                         if match:
                             real_name = match.group(1).strip()
                             if real_name:
-                                filename = real_name
+                                filename = self._safe_filename(real_name)
                                 save_path = save_dir / filename
                                 print(f"   📝 从 Content-Disposition 获取文件名: {filename}")
 
@@ -1908,10 +2092,11 @@ class BrowserManager:
                 except Exception:
                     pass
 
-            try:
-                await new_tab.close()
-            except Exception:
-                pass
+            if close_tabs:
+                try:
+                    await new_tab.close()
+                except Exception:
+                    pass
 
             return [{
                 "filename": filename,
@@ -1927,12 +2112,13 @@ class BrowserManager:
             print(f"❌ [Phase2] aiohttp 兜底下载失败: {e}")
             import traceback
             traceback.print_exc()
-            for p in open_tabs:
-                try:
-                    if not p.is_closed():
-                        await p.close()
-                except Exception:
-                    pass
+            if close_tabs:
+                for p in open_tabs:
+                    try:
+                        if not p.is_closed():
+                            await p.close()
+                    except Exception:
+                        pass
             return [{
                 "filename": "unknown",
                 "status": "failed",
@@ -1955,7 +2141,7 @@ class BrowserManager:
             filename = info.get("filename", "?")
 
             try:
-                filename = dl_obj.suggested_filename or filename
+                filename = self._safe_filename(dl_obj.suggested_filename or filename)
                 save_path = save_path.parent / filename
                 info["filename"] = filename
                 info["path"] = str(save_path)
@@ -2107,6 +2293,87 @@ class BrowserManager:
                     pass
 
             pre_url = page.url
+            pre_state = await self._capture_page_state(page)
+            verification: Dict[str, Any] = {}
+
+            async def _read_control_value(control) -> str:
+                try:
+                    return await control.input_value(timeout=min(timeout, 3000))
+                except Exception:
+                    return await control.evaluate(
+                        "(el) => String(el.value ?? el.textContent ?? '')"
+                    )
+
+            async def _finalize_action_result(result: Dict[str, Any]) -> Dict[str, Any]:
+                active_page = self.page
+                if not active_page or active_page.is_closed():
+                    active_page = page
+                post_state = await self._capture_page_state(active_page)
+                state_changed = pre_state["signature"] != post_state["signature"]
+
+                result["state_signature"] = post_state["signature"]
+                result["previous_state_signature"] = pre_state["signature"]
+                result["state_changed"] = state_changed
+                result["element_name"] = str(ref_info.get("name", ""))[:160]
+                if ref_info.get("href"):
+                    result["element_href"] = str(ref_info["href"])[:500]
+
+                result.update(verification)
+                from_domain = (urlparse(pre_url).hostname or "").lower()
+                to_domain = (urlparse(post_state["url"]).hostname or "").lower()
+                if from_domain and to_domain and from_domain != to_domain:
+                    result["cross_domain_navigation"] = True
+                    result["from_domain"] = from_domain
+                    result["to_domain"] = to_domain
+                    result["external_link"] = (
+                        "外链" in result["element_name"]
+                        or "external" in result["element_name"].lower()
+                    )
+
+                diagnostics = result.setdefault("diagnostics", [])
+                if verification.get("value_verified") is False:
+                    diagnostics.append({
+                        "code": "VALUE_MISMATCH",
+                        "message": "The control value does not match the requested value.",
+                        "recoverable": True,
+                    })
+                if (
+                    "未检测到下载启动" in str(result.get("message", ""))
+                    or "download did not start" in str(result.get("message", "")).lower()
+                ):
+                    diagnostics.append({
+                        "code": "DOWNLOAD_NOT_TRIGGERED",
+                        "message": (
+                            "A download-like page opened, but no browser download "
+                            "event was captured."
+                        ),
+                        "recoverable": True,
+                    })
+
+                meaningful_change = any([
+                    result.get("downloads"),
+                    result.get("navigated"),
+                    result.get("url_changed"),
+                    result.get("_new_tab_content"),
+                    state_changed,
+                    verification.get("value_verified") is True,
+                ])
+                monitored_actions = {
+                    "click", "dblclick", "fill", "type", "press",
+                    "check", "uncheck", "select", "drag",
+                }
+                if action_type in monitored_actions and not meaningful_change:
+                    diagnostics.append({
+                        "code": "NO_STATE_CHANGE",
+                        "message": (
+                            "The action completed without a detectable URL, DOM, "
+                            "download, tab, or control-value change."
+                        ),
+                        "recoverable": True,
+                    })
+                if not diagnostics:
+                    result.pop("diagnostics", None)
+                return result
 
             self._new_pages_since_last_action.clear()
 
@@ -2143,8 +2410,20 @@ class BrowserManager:
                 await _click_with_fallback(locator, ref_info, action_type, timeout)
             elif action_type == "fill":
                 await locator.fill(text, timeout=timeout)
+                actual_value = await _read_control_value(locator)
+                verification.update({
+                    "expected_value": text,
+                    "actual_value": actual_value,
+                    "value_verified": actual_value == text,
+                })
             elif action_type == "type":
                 await locator.press_sequentially(text, delay=50, timeout=timeout)
+                actual_value = await _read_control_value(locator)
+                verification.update({
+                    "expected_value": text,
+                    "actual_value": actual_value,
+                    "value_verified": actual_value.endswith(text),
+                })
             elif action_type == "press":
                 await locator.press(key or text or "Enter", timeout=timeout)
             elif action_type == "hover":
@@ -2161,10 +2440,29 @@ class BrowserManager:
                         raise
             elif action_type == "check":
                 await locator.check(timeout=timeout)
+                actual_checked = await locator.is_checked(timeout=min(timeout, 3000))
+                verification.update({
+                    "expected_value": True,
+                    "actual_value": actual_checked,
+                    "value_verified": actual_checked is True,
+                })
             elif action_type == "uncheck":
                 await locator.uncheck(timeout=timeout)
+                actual_checked = await locator.is_checked(timeout=min(timeout, 3000))
+                verification.update({
+                    "expected_value": False,
+                    "actual_value": actual_checked,
+                    "value_verified": actual_checked is False,
+                })
             elif action_type == "select":
-                await locator.select_option(option or text, timeout=timeout)
+                selected_values = await locator.select_option(
+                    option or text, timeout=timeout
+                )
+                verification.update({
+                    "expected_value": option or text,
+                    "actual_value": selected_values,
+                    "value_verified": isinstance(selected_values, list) and len(selected_values) > 0,
+                })
             elif action_type == "scroll_into_view":
                 await locator.scroll_into_view_if_needed(timeout=timeout)
             elif action_type == "focus":
@@ -2195,7 +2493,7 @@ class BrowserManager:
                             new_pages = list(self._new_pages_since_last_action)
                             if new_pages:
                                 break
-                            direct_downloads = self.consume_downloads()
+                            direct_downloads = await self._collect_any_downloads(timeout_seconds=30)
                             if direct_downloads:
                                 self._new_pages_since_last_action.clear()
                                 result = {
@@ -2205,9 +2503,10 @@ class BrowserManager:
                                     "navigated": False, "url_changed": False,
                                     "downloads": direct_downloads,
                                     "_method": "direct_download_poll",
+                                    "message": f"Download completed: {len(direct_downloads)} file(s).",
                                 }
                                 self._attach_dialog(result)
-                                return result
+                                return await _finalize_action_result(result)
 
                     self._new_pages_since_last_action.clear()
 
@@ -2258,7 +2557,7 @@ class BrowserManager:
                                 "message": msg,
                             }
                             self._attach_dialog(result)
-                            return result
+                            return await _finalize_action_result(result)
 
                         open_new_tabs = [
                             p for p in new_pages if not p.is_closed()
@@ -2267,28 +2566,12 @@ class BrowserManager:
                             new_tab = open_new_tabs[0]
                             new_url = new_tab.url
 
-                            url_lower = new_url.lower()
-                            is_download_page = any(kw in url_lower for kw in [
-                                "/download", "/downfile", "/getfile",
-                                "download=", "action=download",
-                                "attachment", ".tar.gz", ".zip", ".tif",
-                                ".hdf", ".nc", ".grib",
-                            ])
+                            is_download_page = self._looks_like_download_url(new_url)
 
                             if is_download_page or new_url in ("", "about:blank"):
                                 print(f"⚠️ [act] 新 Tab 可能是下载页面: {new_url[:80]}")
-                                await asyncio.sleep(3.0)
-                                final_downloads = self.consume_downloads()
-                                if not final_downloads:
-                                    final_downloads = [
-                                        {"filename": d.get("filename", "?"),
-                                         "url": d.get("url", ""),
-                                         "path": d.get("path", ""),
-                                         "status": "downloading",
-                                         "_background": True}
-                                        for d in self._pending_downloads.values()
-                                        if d["status"] == "downloading"
-                                    ]
+                                await asyncio.sleep(0.5)
+                                final_downloads = await self._collect_any_downloads(timeout_seconds=30)
 
                                 for p in open_new_tabs:
                                     try:
@@ -2310,7 +2593,7 @@ class BrowserManager:
                                         ),
                                     }
                                     self._attach_dialog(result)
-                                    return result
+                                    return await _finalize_action_result(result)
                                 else:
                                     result = {
                                         "success": True, "action": action_type,
@@ -2323,7 +2606,7 @@ class BrowserManager:
                                         ),
                                     }
                                     self._attach_dialog(result)
-                                    return result
+                                    return await _finalize_action_result(result)
                             else:
                                 for tid, pg in self._pages.items():
                                     if pg is new_tab and not pg.is_closed():
@@ -2338,7 +2621,7 @@ class BrowserManager:
                                     "message": "点击后打开了新标签页",
                                 }
                                 self._attach_dialog(result)
-                                return result
+                                return await _finalize_action_result(result)
                 else:
                     self._new_pages_since_last_action.clear()
 
@@ -2365,12 +2648,17 @@ class BrowserManager:
                     if popup_info:
                         result["popup_dismissed"] = popup_info
 
-                downloads = self.consume_downloads()
+                downloads = await self._collect_any_downloads(timeout_seconds=30)
+                if not downloads and real_navigation and self._looks_like_download_url(page.url):
+                    downloads = await self._wait_for_new_tab_download(
+                        [page], timeout_seconds=30, close_tabs=False
+                    )
                 if downloads:
                     result["downloads"] = downloads
+                    result["message"] = f"Download completed: {len(downloads)} file(s)."
 
                 self._attach_dialog(result)
-                return result
+                return await _finalize_action_result(result)
 
             await page.wait_for_timeout(500)
             post_url = page.url
@@ -2399,12 +2687,17 @@ class BrowserManager:
                 if popup_info:
                     result["popup_dismissed"] = popup_info
 
-            downloads = self.consume_downloads()
+            downloads = await self._collect_any_downloads(timeout_seconds=30)
+            if not downloads and real_navigation and self._looks_like_download_url(page.url):
+                downloads = await self._wait_for_new_tab_download(
+                    [page], timeout_seconds=30, close_tabs=False
+                )
             if downloads:
                 result["downloads"] = downloads
+                result["message"] = f"Download completed: {len(downloads)} file(s)."
 
             self._attach_dialog(result)
-            return result
+            return await _finalize_action_result(result)
 
         except Exception as e:
             err = str(e)
@@ -2623,7 +2916,7 @@ class BrowserManager:
             self._invalidate_refs()
             await page.wait_for_timeout(500)
 
-            has_pending = any(d.get("_download_obj") is not None for d in self._pending_downloads.values())
+            has_pending = self._has_pending_native_downloads()
             direct_completed = self.consume_downloads()
             if direct_completed:
                 dl = direct_completed[0]
@@ -2648,7 +2941,7 @@ class BrowserManager:
                     new_pages = list(self._new_pages_since_last_action)
                     if new_pages:
                         break
-                    has_pending = any(d.get("_download_obj") is not None for d in self._pending_downloads.values())
+                    has_pending = self._has_pending_native_downloads()
                     if has_pending:
                         break
 
@@ -2683,7 +2976,7 @@ class BrowserManager:
                     return {"success": True, "filename": dl.get("filename"), "path": dl.get("path"),
                             "size": dl.get("size"), "size_mb": dl.get("size_mb"),
                             "download_url": dl.get("url"), "_method": "polling"}
-                has_pending = any(d.get("_download_obj") is not None for d in self._pending_downloads.values())
+                has_pending = self._has_pending_native_downloads()
                 if has_pending:
                     saved = await self._wait_for_new_tab_download([], timeout_seconds=timeout_s - (time.time() - start_time))
                     if saved:
@@ -4204,7 +4497,7 @@ class BrowserManager:
 
     async def _js_scan_slider(self, page) -> Optional[str]:
         """JS 全局扫描兜底"""
-        result = await page.evaluate("""() => {
+        result = await page.evaluate(r"""() => {
             const cands = [...document.querySelectorAll('div,span,button,i,a')].filter(el=>{
                 const s=window.getComputedStyle(el);
                 if(s.display==='none'||s.visibility==='hidden') return false;

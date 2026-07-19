@@ -6,6 +6,9 @@ import aiofiles
 import hashlib
 import ftplib
 import re
+import time
+import zipfile
+from dataclasses import replace
 from pathlib import Path
 from datetime import datetime
 from typing import Dict, Any, Optional, List
@@ -17,6 +20,258 @@ from memory import MemoryManager, ShortTermMemory
 from browser_manager import BrowserManager
 from browser_router import BrowserToolRouter
 from task_manager import TaskManager
+from sandbox_runtime import ContainerCommandRunner, SandboxConfig, SandboxRuntimeError
+
+
+class SecurityBoundaryError(Exception):
+    pass
+
+
+class WorkspaceGuard:
+    """Runtime boundary for file and shell tools.
+
+    All local paths used by agent tools are canonicalized and checked against
+    task/workspace/download roots before IO happens. The shell remains useful
+    for lightweight validation, but destructive commands and obvious escape
+    attempts are rejected before execution.
+    """
+
+    DESTRUCTIVE_PATTERNS = [
+        r"\brm\s+-", r"\brmdir\b", r"\brd\s+", r"\bdel\b", r"\berase\b",
+        r"\bformat\b", r"\bshutdown\b", r"\breboot\b", r"\btaskkill\b",
+        r"\bRemove-Item\b", r"\bSet-ExecutionPolicy\b", r"\breg\s+",
+        r"\bnet\s+user\b", r"\bsc\s+", r"\bmkfs\b", r"\bdd\s+if=",
+    ]
+    ESCAPE_PATTERNS = [
+        r"\.\.[/\\]", r"~[/\\]", r"%USERPROFILE%", r"%APPDATA%",
+        r"\$HOME", r"\$env:",
+    ]
+
+    def __init__(self, get_task_dir, workspace_dir: Path, download_dir: Path):
+        self._get_task_dir = get_task_dir
+        self.workspace_dir = Path(workspace_dir)
+        self.download_dir = Path(download_dir)
+
+    def allowed_roots(self) -> List[Path]:
+        roots = [self._get_task_dir(), self.workspace_dir, self.download_dir]
+        out = []
+        for root in roots:
+            try:
+                resolved = Path(root).resolve(strict=False)
+                if resolved not in out:
+                    out.append(resolved)
+            except Exception:
+                pass
+        return out
+
+    def write_roots(self) -> List[Path]:
+        roots = [self._get_task_dir(), self.workspace_dir]
+        out = []
+        for root in roots:
+            try:
+                resolved = Path(root).resolve(strict=False)
+                if resolved not in out:
+                    out.append(resolved)
+            except Exception:
+                pass
+        return out
+
+    @staticmethod
+    def _is_relative_to(path: Path, root: Path) -> bool:
+        try:
+            path.relative_to(root)
+            return True
+        except ValueError:
+            return False
+
+    def is_allowed(self, path: Path) -> bool:
+        resolved = Path(path).resolve(strict=False)
+        return any(self._is_relative_to(resolved, root) for root in self.allowed_roots())
+
+    @staticmethod
+    def _reject_relative_escape(path: Path) -> None:
+        if any(part == ".." for part in path.parts):
+            raise SecurityBoundaryError(f"Relative path escapes task workspace: {path}")
+
+    def _check_allowed(self, path: Path) -> Path:
+        resolved = Path(path).resolve(strict=False)
+        if not self.is_allowed(resolved):
+            roots = "; ".join(str(r) for r in self.allowed_roots())
+            raise SecurityBoundaryError(f"Path escapes workspace boundary: {resolved}. Allowed roots: {roots}")
+        return resolved
+
+    def _check_write_allowed(self, path: Path) -> Path:
+        resolved = Path(path).resolve(strict=False)
+        if not any(self._is_relative_to(resolved, root) for root in self.write_roots()):
+            roots = "; ".join(str(r) for r in self.write_roots())
+            raise SecurityBoundaryError(f"Write path escapes task/workspace boundary: {resolved}. Allowed write roots: {roots}")
+        return resolved
+
+    def safe_filename(self, filename: str, fallback: str = "download") -> str:
+        name = Path(str(filename or fallback).replace("\\", "/")).name
+        name = re.sub(r"[\x00-\x1f<>:\"|?*]", "_", name).strip(" .")
+        return name or fallback
+
+    def resolve_read(self, path: str) -> Path:
+        candidate = Path(path)
+        if candidate.is_absolute():
+            return self._check_allowed(candidate)
+        self._reject_relative_escape(candidate)
+        for base in [self._get_task_dir(), self.workspace_dir, self.download_dir]:
+            maybe = Path(base) / candidate
+            if maybe.exists():
+                return self._check_allowed(maybe)
+        return self._check_allowed(Path(self._get_task_dir()) / candidate)
+
+    def resolve_write(self, path: str) -> Path:
+        candidate = Path(path)
+        if not candidate.is_absolute():
+            self._reject_relative_escape(candidate)
+            candidate = Path(self._get_task_dir()) / candidate
+        resolved = self._check_write_allowed(candidate)
+        self._check_write_allowed(resolved.parent)
+        return resolved
+
+    def resolve_dir(self, path: Optional[str]) -> Path:
+        if not path:
+            return self._check_allowed(Path(self._get_task_dir()))
+        candidate = Path(path)
+        if candidate.is_absolute():
+            return self._check_allowed(candidate)
+        self._reject_relative_escape(candidate)
+        for base in [self._get_task_dir(), self.workspace_dir, self.download_dir]:
+            maybe = Path(base) / candidate
+            if maybe.exists():
+                return self._check_allowed(maybe)
+        return self._check_allowed(Path(self._get_task_dir()) / candidate)
+
+    def validate_command(self, command: str) -> None:
+        cmd = command or ""
+        for pattern in self.DESTRUCTIVE_PATTERNS:
+            if re.search(pattern, cmd, flags=re.IGNORECASE):
+                raise SecurityBoundaryError(f"Command rejected by workspace boundary: {pattern}")
+        for pattern in self.ESCAPE_PATTERNS:
+            if re.search(pattern, cmd, flags=re.IGNORECASE):
+                raise SecurityBoundaryError(f"Command contains a workspace escape pattern: {pattern}")
+
+        for m in re.finditer(r"(?<![A-Za-z0-9_])([A-Za-z]:[\\/][^\s\"'<>|]+|/[A-Za-z0-9_./-]+)", cmd):
+            raw_path = m.group(1).strip().rstrip(",;)")
+            path = Path(raw_path)
+            if path.exists() or path.is_absolute():
+                self._check_allowed(path)
+
+
+class ResponsibleUsePolicy:
+    """Responsible deployment controls for public ESS platforms.
+
+    Network tools are rate-limited per host, CAPTCHA solving can be disabled
+    explicitly, and sensitive fields are redacted from audit logs.
+    """
+
+    SENSITIVE_KEYS = {
+        "password", "passwd", "token", "access_token", "refresh_token",
+        "api_key", "apikey", "client_key", "secret", "authorization",
+        "cookie", "credentials", "value",
+    }
+
+    def __init__(self, audit_path: Path):
+        self.audit_path = Path(audit_path)
+        self.audit_path.parent.mkdir(parents=True, exist_ok=True)
+        self.min_request_interval = float(os.environ.get("GEOAGENT_MIN_REQUEST_INTERVAL", "1.5"))
+        self.max_active_downloads = int(os.environ.get("GEOAGENT_MAX_ACTIVE_DOWNLOADS", "3"))
+        self.allowed_domains = self._parse_domain_list(os.environ.get("GEOAGENT_ALLOWED_DOMAINS", ""))
+        self.blocked_domains = self._parse_domain_list(os.environ.get("GEOAGENT_BLOCKED_DOMAINS", ""))
+        self.captcha_solve_enabled = os.environ.get(
+            "GEOAGENT_CAPTCHA_SOLVE_ENABLED", "true"
+        ).lower() in ("1", "true", "yes")
+        self.responsible_ack = os.environ.get(
+            "GEOAGENT_RESPONSIBLE_USE_ACK", "true"
+        ).lower() in ("1", "true", "yes", "i_accept_responsible_use")
+        self._last_request_by_host: Dict[str, float] = {}
+
+    @staticmethod
+    def _parse_domain_list(raw: str) -> List[str]:
+        return [d.strip().lower().lstrip(".") for d in (raw or "").split(",") if d.strip()]
+
+    @staticmethod
+    def _domain_matches(host: str, domain: str) -> bool:
+        host = (host or "").lower()
+        domain = (domain or "").lower().lstrip(".")
+        return host == domain or host.endswith("." + domain)
+
+    def assert_domain_allowed(self, url: str, purpose: str) -> None:
+        host = urlparse(url or "").netloc.lower()
+        if not host:
+            return
+        if any(self._domain_matches(host, d) for d in self.blocked_domains):
+            self.audit("domain_blocked", {"url": url, "host": host, "purpose": purpose})
+            raise PermissionError(f"Responsible-use policy blocks this domain: {host}")
+        if self.allowed_domains and not any(self._domain_matches(host, d) for d in self.allowed_domains):
+            self.audit("domain_not_allowed", {"url": url, "host": host, "purpose": purpose})
+            raise PermissionError(f"Domain is outside GEOAGENT_ALLOWED_DOMAINS: {host}")
+
+    def _redact(self, obj):
+        if isinstance(obj, dict):
+            out = {}
+            for k, v in obj.items():
+                if str(k).lower() in self.SENSITIVE_KEYS:
+                    out[k] = "<redacted>"
+                else:
+                    out[k] = self._redact(v)
+            return out
+        if isinstance(obj, list):
+            return [self._redact(v) for v in obj]
+        return obj
+
+    def audit(self, event: str, data: Dict[str, Any]) -> None:
+        record = {
+            "ts": datetime.now().isoformat(),
+            "event": event,
+            "data": self._redact(data),
+        }
+        try:
+            with open(self.audit_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+
+    async def throttle_url(self, url: str, purpose: str) -> None:
+        host = urlparse(url or "").netloc.lower()
+        if not host:
+            return
+        self.assert_domain_allowed(url, purpose)
+        now = time.monotonic()
+        last = self._last_request_by_host.get(host, 0.0)
+        wait = self.min_request_interval - (now - last)
+        if wait > 0:
+            await asyncio.sleep(wait)
+        self._last_request_by_host[host] = time.monotonic()
+        self.audit("network_request", {"url": url, "host": host, "purpose": purpose})
+
+    def assert_download_capacity(self, active_count: int, url: str) -> None:
+        if active_count >= self.max_active_downloads:
+            self.audit("download_blocked_capacity", {"url": url, "active_count": active_count})
+            raise PermissionError(
+                f"Responsible-use policy blocked download: {active_count} active downloads "
+                f"(limit {self.max_active_downloads})."
+            )
+
+    def assert_captcha_allowed(self, captcha_type: str) -> None:
+        if self.captcha_solve_enabled and self.responsible_ack:
+            self.audit("captcha_solve_allowed", {"captcha_type": captcha_type})
+            return
+        self.audit("captcha_solve_blocked", {
+            "captcha_type": captcha_type,
+            "captcha_solve_enabled": self.captcha_solve_enabled,
+            "responsible_ack": self.responsible_ack,
+        })
+        raise PermissionError(
+            "CAPTCHA solving is disabled by responsible-use policy. "
+            "Use manual verification, or explicitly set both "
+            "GEOAGENT_CAPTCHA_SOLVE_ENABLED=true and "
+            "GEOAGENT_RESPONSIBLE_USE_ACK=true only when this is permitted by "
+            "the target platform's terms of service."
+        )
 
 
 class ToolExecutor:
@@ -25,7 +280,8 @@ class ToolExecutor:
     def __init__(self, download_dir: str = "./downloads",
                  workspace_dir: str = "./workspace",
                  memory_file: str = "./geonavigator_memory.json",
-                 proxy_url: Optional[str] = None):
+                 proxy_url: Optional[str] = None,
+                 sandbox_config: Optional[SandboxConfig] = None):
         self.download_dir = Path(download_dir)
         self.workspace_dir = Path(workspace_dir)
         self.download_dir.mkdir(parents=True, exist_ok=True)
@@ -42,6 +298,15 @@ class ToolExecutor:
         self.memory = MemoryManager(memory_file=memory_file)
         self.short_memory = ShortTermMemory()
         self.task_manager = TaskManager(base_download_dir=str(self.download_dir))
+        self.guard = WorkspaceGuard(
+            get_task_dir=lambda: self.task_manager.get_task_dir(),
+            workspace_dir=self.workspace_dir,
+            download_dir=self.download_dir,
+        )
+        self.command_runner = ContainerCommandRunner(sandbox_config)
+        self.responsible_policy = ResponsibleUsePolicy(
+            self.workspace_dir / "responsible_use_audit.jsonl"
+        )
 
         # ★ 模块开关
         self.sop_enabled: bool = True
@@ -78,6 +343,26 @@ class ToolExecutor:
             print(f"🌐 [ToolExecutor] 代理: {proxy_url}")
 
     # ==================== 代理管理 ====================
+
+    @property
+    def container_enabled(self) -> bool:
+        """Whether custom validation scripts may run in a container."""
+        return self.command_runner.config.mode == "container"
+
+    def set_container_enabled(self, enabled: bool) -> Dict[str, Any]:
+        """Toggle container execution without enabling a host-shell fallback."""
+        mode = "container" if enabled else "disabled"
+        self.command_runner.config = replace(self.command_runner.config, mode=mode)
+        return {
+            "success": True,
+            "enabled": bool(enabled),
+            "mode": mode,
+            "message": (
+                "Container-based script validation is enabled."
+                if enabled
+                else "Container-based script validation is disabled; built-in file validation remains available."
+            ),
+        }
 
     def set_proxy(self, proxy_url: Optional[str]):
         old = self._proxy_url
@@ -213,6 +498,7 @@ class ToolExecutor:
         params = {"q": query, "count": str(max_results)}
         headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}
         timeout = aiohttp.ClientTimeout(total=15, connect=10)
+        await self.responsible_policy.throttle_url("https://cn.bing.com/search", "web_search")
         async with session.get("https://cn.bing.com/search", params=params, headers=headers, timeout=timeout, proxy=self._proxy_url) as response:
             if response.status != 200: raise Exception(f"HTTP {response.status}")
             html = await response.text()
@@ -237,6 +523,7 @@ class ToolExecutor:
         params = {"wd": query, "rn": str(max_results)}
         headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", "Accept-Language": "zh-CN,zh;q=0.9"}
         timeout = aiohttp.ClientTimeout(total=15, connect=10)
+        await self.responsible_policy.throttle_url("https://www.baidu.com/s", "web_search")
         async with session.get("https://www.baidu.com/s", params=params, headers=headers, timeout=timeout, proxy=self._proxy_url) as response:
             if response.status != 200: raise Exception(f"HTTP {response.status}")
             html = await response.text()
@@ -254,6 +541,7 @@ class ToolExecutor:
         import urllib.parse
         session = await self._get_session()
         timeout = aiohttp.ClientTimeout(total=10, connect=5)
+        await self.responsible_policy.throttle_url("https://html.duckduckgo.com/html/", "web_search")
         async with session.post("https://html.duckduckgo.com/html/", data={"q": query}, timeout=timeout, proxy=self._proxy_url) as response:
             if response.status != 200: raise Exception(f"HTTP {response.status}")
             html = await response.text()
@@ -278,6 +566,7 @@ class ToolExecutor:
     async def web_fetch(self, url: str, extract_links: bool = False) -> Dict[str, Any]:
         try:
             session = await self._get_session()
+            await self.responsible_policy.throttle_url(url, "web_fetch")
             async with session.get(url, proxy=self._proxy_url) as response:
                 if response.status != 200:
                     return {"success": False, "error": f"获取失败: HTTP {response.status}"}
@@ -328,6 +617,8 @@ class ToolExecutor:
     async def download(self, url: str, filename: Optional[str] = None) -> Dict[str, Any]:
         try:
             session = await self._get_session()
+            self.responsible_policy.assert_download_capacity(len(self.active_downloads), url)
+            await self.responsible_policy.throttle_url(url, "download")
             save_dir = self.task_manager.get_task_dir()
             async with session.get(url, allow_redirects=True, proxy=self._proxy_url) as response:
                 if response.status != 200:
@@ -339,7 +630,8 @@ class ToolExecutor:
                         if match: filename = match.group(1).strip()
                     if not filename: filename = os.path.basename(urlparse(url).path)
                     if not filename: filename = f"download_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-                filepath = save_dir / filename
+                filename = self.guard.safe_filename(filename)
+                filepath = self.guard.resolve_write(filename)
                 total_size = int(response.headers.get('Content-Length', 0))
                 dl_id = f"http_{datetime.now().strftime('%H%M%S')}_{filename}"
                 self.active_downloads[dl_id] = {"type": "http", "filename": filename, "url": url, "total": total_size, "downloaded": 0, "status": "downloading", "started_at": datetime.now().isoformat()}
@@ -368,10 +660,13 @@ class ToolExecutor:
     async def ftp_download(self, host: str, remote_path: str, username: str = "anonymous", password: str = "geonavigator@example.com", filename: Optional[str] = None, port: int = 21) -> Dict[str, Any]:
         try:
             save_dir = self.task_manager.get_task_dir()
+            self.responsible_policy.assert_download_capacity(len(self.active_downloads) + len(self._bg_tasks), f"ftp://{host}{remote_path}")
+            self.responsible_policy.audit("ftp_download_start", {"host": host, "remote_path": remote_path, "username": username})
             if not filename:
                 filename = os.path.basename(remote_path)
                 if not filename: filename = f"ftp_download_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-            filepath = save_dir / filename
+            filename = self.guard.safe_filename(filename)
+            filepath = self.guard.resolve_write(filename)
             ftp_url = f"ftp://{host}{remote_path}"
             loop = asyncio.get_event_loop()
             file_size = await loop.run_in_executor(None, self._ftp_get_size, host, port, username, password, remote_path)
@@ -401,6 +696,8 @@ class ToolExecutor:
         try:
             save_dir = self.task_manager.get_task_dir()
             ftp_url = f"ftp://{host}{remote_path}"
+            self.responsible_policy.assert_download_capacity(len(self.active_downloads) + len(self._bg_tasks), ftp_url)
+            self.responsible_policy.audit("ftp_dir_download_start", {"host": host, "remote_path": remote_path, "username": username})
             loop = asyncio.get_event_loop()
             file_list = await loop.run_in_executor(None, self._ftp_list_recursive_sync, host, port, username, password, remote_path, file_pattern)
             if not file_list: return {"success": False, "error": f"FTP目录为空或无法访问: {remote_path}"}
@@ -420,8 +717,10 @@ class ToolExecutor:
                     ftp = ftplib.FTP(); ftp.connect(host, port, timeout=60); ftp.login(username, password); ftp.set_pasv(True)
                     for fi in file_list:
                         rpath = fi["path"]; rel = rpath[len(remote_path):] if rpath.startswith(remote_path) else rpath
-                        local_path = save_dir / rel.lstrip("/"); local_path.parent.mkdir(parents=True, exist_ok=True)
-                        self._bg_tasks[task_id]["current_file"] = rel.lstrip("/")
+                        rel_name = rel.lstrip("/\\")
+                        local_path = self.guard.resolve_write(rel_name)
+                        local_path.parent.mkdir(parents=True, exist_ok=True)
+                        self._bg_tasks[task_id]["current_file"] = rel_name
                         try:
                             with open(str(local_path), 'wb') as f: ftp.retrbinary(f'RETR {rpath}', f.write, blocksize=8192)
                             completed += 1
@@ -502,60 +801,352 @@ class ToolExecutor:
     # ======================== 系统工具 ========================
 
     async def exec(self, command: str, timeout: int = 60) -> Dict[str, Any]:
+        if not self.container_enabled:
+            return {
+                "success": False,
+                "disabled": True,
+                "container_enabled": False,
+                "error": (
+                    "Container script validation is disabled. Use validate_data_file for "
+                    "built-in validation, or enable it in Module Settings to run a custom script."
+                ),
+            }
         try:
-            cwd = str(self.task_manager.get_task_dir())
-            process = await asyncio.create_subprocess_shell(command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, cwd=cwd)
-            try: stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
-            except asyncio.TimeoutError: process.kill(); return {"success": False, "error": f"命令超时 ({timeout}秒)"}
-            return {"success": process.returncode == 0, "command": command, "returncode": process.returncode, "stdout": stdout.decode('utf-8', errors='replace')[:10000], "stderr": stderr.decode('utf-8', errors='replace')[:5000]}
-        except Exception as e: return {"success": False, "error": f"执行出错: {str(e)}"}
+            self.guard.validate_command(command)
+            task_dir = self.guard.resolve_dir(None)
+            result = await self.command_runner.run(command, task_dir, timeout)
+            self.responsible_policy.audit("sandbox_exec", {
+                "success": result.get("success", False),
+                "runtime": result.get("runtime", ""),
+                "image": result.get("image", ""),
+                "returncode": result.get("returncode"),
+                "workspace": str(task_dir),
+            })
+            return result
+        except (SecurityBoundaryError, SandboxRuntimeError) as e:
+            self.responsible_policy.audit("sandbox_exec_rejected", {
+                "reason": str(e),
+            })
+            return {"success": False, "error": f"Security boundary violation: {str(e)}"}
+        except Exception as e:
+            return {"success": False, "error": f"Sandbox execution error: {str(e)}"}
 
-    async def read_file(self, path: str, encoding: str = 'utf-8', binary: bool = False, max_bytes: int = 10000) -> Dict[str, Any]:
+    async def read_file(self, path: str, encoding: str = 'utf-8', binary: bool = False,
+                        max_bytes: int = 10000) -> Dict[str, Any]:
         try:
-            filepath = Path(path)
-            if not filepath.is_absolute():
-                for base in [self.task_manager.get_task_dir(), self.workspace_dir, self.download_dir]:
-                    if (base / path).exists(): filepath = base / path; break
-            if not filepath.exists(): return {"success": False, "error": f"文件不存在: {path}"}
+            filepath = self.guard.resolve_read(path)
+            if not filepath.exists():
+                return {"success": False, "error": f"File does not exist: {path}"}
             stat = filepath.stat()
             if binary:
-                async with aiofiles.open(filepath, 'rb') as f: content = await f.read(max_bytes)
-                return {"success": True, "path": str(filepath), "size": stat.st_size, "binary": True, "hex_preview": content[:200].hex(), "first_bytes": list(content[:50])}
-            else:
-                async with aiofiles.open(filepath, 'r', encoding=encoding) as f: content = await f.read(max_bytes)
-                return {"success": True, "path": str(filepath), "size": stat.st_size, "content": content, "truncated": stat.st_size > max_bytes}
-        except Exception as e: return {"success": False, "error": f"读取出错: {str(e)}"}
+                async with aiofiles.open(filepath, 'rb') as f:
+                    content = await f.read(max_bytes)
+                return {
+                    "success": True,
+                    "path": str(filepath),
+                    "size": stat.st_size,
+                    "binary": True,
+                    "hex_preview": content[:200].hex(),
+                    "first_bytes": list(content[:50]),
+                }
+            async with aiofiles.open(filepath, 'r', encoding=encoding) as f:
+                content = await f.read(max_bytes)
+            return {
+                "success": True,
+                "path": str(filepath),
+                "size": stat.st_size,
+                "content": content,
+                "truncated": stat.st_size > max_bytes,
+            }
+        except SecurityBoundaryError as e:
+            return {"success": False, "error": f"Security boundary violation: {str(e)}"}
+        except Exception as e:
+            return {"success": False, "error": f"Read error: {str(e)}"}
 
     async def write_file(self, path: str, content: str, append: bool = False) -> Dict[str, Any]:
         try:
-            filepath = Path(path)
-            if not filepath.is_absolute(): filepath = self.task_manager.get_task_dir() / path
+            filepath = self.guard.resolve_write(path)
             filepath.parent.mkdir(parents=True, exist_ok=True)
             mode = 'a' if append else 'w'
-            async with aiofiles.open(filepath, mode, encoding='utf-8') as f: await f.write(content)
-            return {"success": True, "path": str(filepath.absolute()), "size": len(content), "mode": "append" if append else "write"}
-        except Exception as e: return {"success": False, "error": f"写入出错: {str(e)}"}
+            async with aiofiles.open(filepath, mode, encoding='utf-8') as f:
+                await f.write(content)
+            return {
+                "success": True,
+                "path": str(filepath),
+                "size": len(content),
+                "mode": "append" if append else "write",
+            }
+        except SecurityBoundaryError as e:
+            return {"success": False, "error": f"Security boundary violation: {str(e)}"}
+        except Exception as e:
+            return {"success": False, "error": f"Write error: {str(e)}"}
 
-    async def list_dir(self, path: Optional[str] = None, recursive: bool = False, pattern: Optional[str] = None) -> Dict[str, Any]:
+    async def list_dir(self, path: Optional[str] = None, recursive: bool = False,
+                       pattern: Optional[str] = None) -> Dict[str, Any]:
         try:
-            if path:
-                dirpath = Path(path)
-                if not dirpath.is_absolute():
-                    for base in [self.workspace_dir, self.download_dir]:
-                        if (base / path).exists(): dirpath = base / path; break
-            else: dirpath = self.task_manager.get_task_dir()
-            if not dirpath.exists(): return {"success": False, "error": f"目录不存在: {path}"}
+            dirpath = self.guard.resolve_dir(path)
+            if not dirpath.exists():
+                return {"success": False, "error": f"Directory does not exist: {path}"}
+            if not dirpath.is_dir():
+                return {"success": False, "error": f"Not a directory: {path}"}
             glob_pattern = pattern or '*'
             items = list(dirpath.rglob(glob_pattern) if recursive else dirpath.glob(glob_pattern))
             files = []
             for item in items[:100]:
                 try:
-                    stat = item.stat()
-                    files.append({"name": item.name, "path": str(item), "type": "dir" if item.is_dir() else "file", "size": stat.st_size if item.is_file() else 0, "modified": datetime.fromtimestamp(stat.st_mtime).isoformat()})
-                except Exception: pass
+                    item_path = self.guard._check_allowed(item)
+                    stat = item_path.stat()
+                    files.append({
+                        "name": item_path.name,
+                        "path": str(item_path),
+                        "type": "dir" if item_path.is_dir() else "file",
+                        "size": stat.st_size if item_path.is_file() else 0,
+                        "modified": datetime.fromtimestamp(stat.st_mtime).isoformat(),
+                    })
+                except Exception:
+                    pass
             files.sort(key=lambda x: (x['type'] == 'file', x['name']))
             return {"success": True, "path": str(dirpath), "count": len(files), "files": files}
-        except Exception as e: return {"success": False, "error": f"列出目录出错: {str(e)}"}
+        except SecurityBoundaryError as e:
+            return {"success": False, "error": f"Security boundary violation: {str(e)}"}
+        except Exception as e:
+            return {"success": False, "error": f"List error: {str(e)}"}
+
+
+    async def validate_data_file(self, path: str, max_items: int = 20) -> Dict[str, Any]:
+        """Identify and lightly validate common ESS data files.
+
+        This tool starts with file signatures instead of extensions. Many NASA
+        .hdf products are HDF4 and will fail with h5py even when healthy.
+        """
+        try:
+            filepath = self.guard.resolve_read(path)
+            if not filepath.exists():
+                return {"success": False, "error": f"File does not exist: {path}"}
+            if not filepath.is_file():
+                return {"success": False, "error": f"Not a file: {path}"}
+
+            stat = filepath.stat()
+            with open(filepath, "rb") as f:
+                header = f.read(512)
+
+            detected = self._detect_data_format(filepath, header)
+            result: Dict[str, Any] = {
+                "success": True,
+                "path": str(filepath),
+                "filename": filepath.name,
+                "size": stat.st_size,
+                "size_mb": round(stat.st_size / (1024 * 1024), 3),
+                "format": detected,
+                "header_hex": header[:16].hex(),
+                "validation_level": "signature",
+                "readable": False,
+                "warnings": [],
+                "metadata": {},
+            }
+
+            result.update(self._read_data_metadata(filepath, detected, max_items=max_items))
+            return result
+        except SecurityBoundaryError as e:
+            return {"success": False, "error": f"Security boundary violation: {str(e)}"}
+        except Exception as e:
+            return {"success": False, "error": f"Validation error: {str(e)}"}
+
+    @staticmethod
+    def _detect_data_format(filepath: Path, header: bytes) -> str:
+        lower_name = filepath.name.lower()
+        if header.startswith(b"\x89HDF\r\n\x1a\n"):
+            return "HDF5"
+        if header[:4] == bytes.fromhex("0e031301"):
+            return "HDF4"
+        if header.startswith(b"CDF\x01") or header.startswith(b"CDF\x02") or header.startswith(b"CDF\x05"):
+            return "NetCDF classic"
+        if header.startswith(b"PK\x03\x04") or header.startswith(b"PK\x05\x06") or header.startswith(b"PK\x07\x08"):
+            return "ZIP"
+        if header[:4] in (b"II*\x00", b"MM\x00*") or lower_name.endswith((".tif", ".tiff", ".geotiff")):
+            return "GeoTIFF/TIFF"
+        stripped = header.lstrip()
+        if stripped.startswith(b"{") or stripped.startswith(b"["):
+            return "JSON/GeoJSON"
+        if header.startswith(b"GRIB"):
+            return "GRIB"
+        if header.startswith(b"SQLite format 3") and lower_name.endswith(".gpkg"):
+            return "GeoPackage"
+        if header.startswith(b"SQLite format 3"):
+            return "SQLite"
+        if lower_name.endswith((".shp", ".shx", ".dbf")):
+            return "ESRI Shapefile component"
+        if lower_name.endswith((".csv", ".tsv", ".txt")):
+            return "Delimited text"
+        return "Unknown"
+
+    @staticmethod
+    def _read_data_metadata(filepath: Path, detected: str, max_items: int = 20) -> Dict[str, Any]:
+        max_items = max(1, min(int(max_items or 20), 100))
+        try:
+            if detected == "HDF5":
+                import h5py
+                datasets = []
+                with h5py.File(filepath, "r") as ds:
+                    attrs = {str(k): str(v)[:300] for k, v in list(ds.attrs.items())[:max_items]}
+                    def visitor(name, obj):
+                        if len(datasets) >= max_items:
+                            return
+                        if hasattr(obj, "shape"):
+                            datasets.append({
+                                "name": name,
+                                "shape": tuple(int(x) for x in obj.shape),
+                                "dtype": str(obj.dtype),
+                            })
+                    ds.visititems(visitor)
+                return {
+                    "validation_level": "library_open",
+                    "readable": True,
+                    "metadata": {"global_attrs": attrs, "datasets": datasets},
+                }
+
+            if detected == "NetCDF classic":
+                import netCDF4
+                with netCDF4.Dataset(filepath, "r") as ds:
+                    dims = {k: len(v) for k, v in list(ds.dimensions.items())[:max_items]}
+                    vars_ = {
+                        k: {"shape": tuple(int(x) for x in v.shape), "dtype": str(v.dtype)}
+                        for k, v in list(ds.variables.items())[:max_items]
+                    }
+                    attrs = {k: str(getattr(ds, k))[:300] for k in ds.ncattrs()[:max_items]}
+                return {
+                    "validation_level": "library_open",
+                    "readable": True,
+                    "metadata": {"dimensions": dims, "variables": vars_, "global_attrs": attrs},
+                }
+
+            if detected == "HDF4":
+                try:
+                    from pyhdf.SD import SD, SDC
+                except Exception as e:
+                    return {
+                        "validation_level": "signature",
+                        "readable": False,
+                        "warnings": [
+                            "HDF4 signature is valid, but pyhdf is unavailable in this runtime.",
+                            f"pyhdf import error: {e}",
+                        ],
+                        "metadata": {},
+                    }
+                hdf = SD(str(filepath), SDC.READ)
+                try:
+                    datasets = []
+                    for name, info in list(hdf.datasets().items())[:max_items]:
+                        datasets.append({"name": name, "shape": info[0], "dtype_code": info[1], "dims": info[2]})
+                    attrs = {str(k): str(v)[:300] for k, v in list(hdf.attributes().items())[:max_items]}
+                finally:
+                    hdf.end()
+                return {
+                    "validation_level": "library_open",
+                    "readable": True,
+                    "metadata": {"global_attrs": attrs, "datasets": datasets},
+                }
+
+            if detected == "ZIP":
+                with zipfile.ZipFile(filepath, "r") as zf:
+                    all_names = zf.namelist()
+                    names = all_names[:max_items]
+                    lower_names = {n.lower() for n in all_names}
+                    bad_file = zf.testzip()
+                warnings = []
+                if bad_file:
+                    warnings.append(f"ZIP integrity check failed at member: {bad_file}")
+                return {
+                    "validation_level": "library_open" if not bad_file else "container_error",
+                    "readable": bad_file is None,
+                    "warnings": warnings,
+                    "metadata": {
+                        "members": names,
+                        "is_shapefile_bundle": bool(
+                            any(n.endswith(".shp") for n in lower_names)
+                            and any(n.endswith(".dbf") for n in lower_names)
+                            and any(n.endswith(".shx") for n in lower_names)
+                        ),
+                    },
+                }
+
+            if detected == "GeoPackage":
+                try:
+                    import sqlite3
+                    with sqlite3.connect(f"file:{filepath}?mode=ro", uri=True) as conn:
+                        cur = conn.execute("select table_name, data_type, identifier, srs_id from gpkg_contents limit ?", (max_items,))
+                        layers = [
+                            {"table_name": r[0], "data_type": r[1], "identifier": r[2], "srs_id": r[3]}
+                            for r in cur.fetchall()
+                        ]
+                        cur = conn.execute("select organization, organization_coordsys_id, definition from gpkg_spatial_ref_sys limit ?", (max_items,))
+                        srs = [
+                            {"organization": r[0], "code": r[1], "definition": str(r[2])[:200]}
+                            for r in cur.fetchall()
+                        ]
+                    return {
+                        "validation_level": "library_open",
+                        "readable": True,
+                        "metadata": {"layers": layers, "spatial_ref_sys": srs},
+                    }
+                except Exception as e:
+                    return {
+                        "validation_level": "signature",
+                        "readable": False,
+                        "warnings": [f"GeoPackage SQLite signature is valid, but metadata query failed: {e}"],
+                        "metadata": {},
+                    }
+
+            if detected == "GeoTIFF/TIFF":
+                try:
+                    import rasterio
+                except Exception as e:
+                    return {
+                        "validation_level": "signature",
+                        "readable": False,
+                        "warnings": [f"TIFF signature is valid, but rasterio is unavailable: {e}"],
+                        "metadata": {},
+                    }
+                with rasterio.open(filepath) as ds:
+                    return {
+                        "validation_level": "library_open",
+                        "readable": True,
+                        "metadata": {
+                            "driver": ds.driver,
+                            "width": ds.width,
+                            "height": ds.height,
+                            "count": ds.count,
+                            "crs": str(ds.crs) if ds.crs else "",
+                            "bounds": tuple(float(x) for x in ds.bounds),
+                            "dtypes": list(ds.dtypes),
+                        },
+                    }
+
+            if detected == "JSON/GeoJSON":
+                with open(filepath, "r", encoding="utf-8", errors="replace") as f:
+                    data = json.load(f)
+                metadata = {"json_type": type(data).__name__}
+                if isinstance(data, dict):
+                    metadata["keys"] = list(data.keys())[:max_items]
+                    if data.get("type"):
+                        metadata["geojson_type"] = data.get("type")
+                    if isinstance(data.get("features"), list):
+                        metadata["feature_count"] = len(data["features"])
+                return {"validation_level": "library_open", "readable": True, "metadata": metadata}
+
+            return {
+                "validation_level": "signature",
+                "readable": detected != "Unknown",
+                "warnings": [] if detected != "Unknown" else ["Unknown file signature; use a format-specific reader if needed."],
+                "metadata": {},
+            }
+        except Exception as e:
+            return {
+                "validation_level": "open_failed",
+                "readable": False,
+                "warnings": [f"{detected} reader failed: {e}"],
+                "metadata": {},
+            }
 
     async def geo_catalog(self, category: str = "all", keyword: Optional[str] = None) -> Dict[str, Any]:
         results = [item for item in self.geo_catalogs if (category == "all" or item["category"] == category) and (not keyword or keyword.lower() in item["name"].lower() or keyword.lower() in item["description"].lower())]
@@ -572,6 +1163,7 @@ class ToolExecutor:
         """
         # ★★★ 关键: 凭证绝不提纯！密码必须原样存储 ★★★
         if category == "credential":
+            self.responsible_policy.audit("credential_store", {"key": key, "value": value, "description": description})
             print(f"🔑 [记忆存储] 凭证类型，直接原样存储: {key}")
             return self.memory.store(key, value, category, description)
 
@@ -762,18 +1354,20 @@ guide_text 要求:
                     });
                 }""")
                 if slider_present:
+                    auto_enabled = (
+                        self.responsible_policy.captcha_solve_enabled
+                        and self.responsible_policy.responsible_ack
+                    )
                     return {
                         "success": True,
                         "found": True,
                         "captcha_type": "slider",
+                        "auto_solve_enabled": auto_enabled,
                         "captcha_refs": [],
                         "input_refs": [],
                         "screenshot_path": None,
-                        "message": (
-                            "⚠️ 检测到滑块拼图验证码！"
-                            "\n💡 请调用: captcha_solve(captcha_type='slider')"
-                            "\n系统将自动识别缺口位置，拖拽拼图块使其与缺口精确重合。"
-                        ),
+                        "message": "Slider CAPTCHA detected. Call captcha_solve with captcha_type='slider'."
+                        if auto_enabled else "Slider CAPTCHA detected, but automatic solving is disabled.",
                     }
             except Exception:
                 pass
@@ -787,16 +1381,28 @@ guide_text 要求:
             shot = await self.browser.screenshot(filename="captcha_detect.png")
             screenshot_path = shot.get("path")
 
+        auto_enabled = (
+            self.responsible_policy.captcha_solve_enabled
+            and self.responsible_policy.responsible_ack
+        )
         msg = f"检测到 {len(captcha_refs)} 个验证码元素: {', '.join(captcha_refs)}"
         if input_refs:
             msg += f"\n验证码输入框: {', '.join(input_refs)}"
-            msg += f"\n💡 建议: captcha_solve(captcha_type='image', image_ref='{captcha_refs[0]}', input_ref='{input_refs[0]}')"
+        if auto_enabled:
+            msg += "\n请直接调用 captcha_solve 自动识别并填写验证码。"
+        else:
+            msg += "\n自动验证码识别已被用户关闭，请进行人工验证。"
 
-        return {"success": True, "found": True, "captcha_refs": captcha_refs, "input_refs": input_refs, "screenshot_path": screenshot_path, "message": msg}
+        return {"success": True, "found": True, "auto_solve_enabled": auto_enabled, "captcha_refs": captcha_refs, "input_refs": input_refs, "screenshot_path": screenshot_path, "message": msg}
 
     async def captcha_solve(self, captcha_type: str = "image", image_ref: Optional[str] = None, input_ref: Optional[str] = None, submit_ref: Optional[str] = None, max_retries: int = 3) -> Dict[str, Any]:
         if not self.browser._launched or not self.browser.page:
             return {"success": False, "error": "浏览器未打开"}
+        try:
+            self.responsible_policy.assert_captcha_allowed(captcha_type)
+        except PermissionError as e:
+            return {"success": False, "error": str(e), "responsible_use_blocked": True}
+
 
         # ★ 滑块验证码处理分支
         if captcha_type == "slider":
@@ -822,9 +1428,8 @@ guide_text 要求:
                     "error": result.get("error", "拼图拖拽未对齐"),
                     "attempts": result.get("attempts", 0),
                     "hint": (
-                        "自动拼图对齐失败。可尝试手动指定拖拽距离: "
-                        "browser(action='slide_captcha', drag_distance=150) "
-                        "（通常 100-250px，取决于缺口位置）。"
+                        "Automatic slider CAPTCHA solving failed or is restricted. "
+                        "Use manual verification unless the target platform explicitly permits automation."
                     ),
                 }
 
@@ -909,6 +1514,23 @@ guide_text 要求:
         # ★ 统一浏览器工具路由
         if tool_name == "browser":
             try:
+                action = arguments.get("action", "")
+                if action == "navigate" and arguments.get("url"):
+                    await self.responsible_policy.throttle_url(arguments.get("url", ""), "browser_navigate")
+                elif action == "click_download":
+                    self.responsible_policy.assert_download_capacity(
+                        len(self.active_downloads) + len(self._bg_tasks),
+                        self.browser.page.url if self.browser.page else "browser_download",
+                    )
+                    self.responsible_policy.audit("browser_click_download", {"url": self.browser.page.url if self.browser.page else "", "ref": arguments.get("ref", "")})
+                elif action in ("slide_captcha",):
+                    try:
+                        self.responsible_policy.assert_captcha_allowed("slider")
+                    except PermissionError as e:
+                        result = {"success": False, "error": str(e), "responsible_use_blocked": True}
+                        return json.dumps(result, ensure_ascii=False, indent=2)
+                else:
+                    self.responsible_policy.audit("browser_action", {"action": action, "url": self.browser.page.url if self.browser.page else ""})
                 result = await self.browser_router.execute(arguments)
             except Exception as e:
                 result = {"success": False, "error": str(e)}
@@ -950,6 +1572,7 @@ guide_text 要求:
             "ftp_list": self.ftp_list,
             "exec": self.exec, "read_file": self.read_file,
             "write_file": self.write_file, "list_dir": self.list_dir,
+            "validate_data_file": self.validate_data_file,
             "geo_catalog": self.geo_catalog,
             "memory_store": self.memory_store, "memory_recall": self.memory_recall,
             "memory_delete": self.memory_delete,

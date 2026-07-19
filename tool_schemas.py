@@ -337,7 +337,7 @@ TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "exec",
-            "description": "在受限制的本地任务工作区执行 Shell 命令。执行超时时间默认为60秒。核心用途：用于执行通过 write_file 编写的 Python 校验脚本（例如执行 `python verify_data.py`），以核验刚下载的数据文件是否损坏及其内部元数据是否符合检索要求。",
+            "description": "Optionally run a Python validation command in an ephemeral container when Container Script Validation is enabled in Module Settings. Host shell execution is never used. The container mounts only the current task directory, has no network access, and enforces resource limits. Only python/python3 commands without shell operators are accepted. When disabled, use validate_data_file instead.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -409,6 +409,21 @@ TOOLS_SCHEMA = [
                     "pattern": {"type": "string"}
                 },
                 "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "validate_data_file",
+            "description": "Identify and lightly validate common Earth/ESS data files after download. Detects by file signature first, then uses available readers for HDF4, HDF5, NetCDF, GeoTIFF/TIFF, ZIP/Shapefile bundles, JSON/GeoJSON, GRIB, GeoPackage, and delimited text. Use this before writing custom validation scripts, especially for .hdf files because NASA .hdf may be HDF4 rather than HDF5.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Downloaded file path, relative to current task workspace or an allowed absolute workspace path."},
+                    "max_items": {"type": "integer", "description": "Maximum metadata items/datasets/variables to return; default 20."}
+                },
+                "required": ["path"]
             }
         }
     },
@@ -526,12 +541,7 @@ TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "captcha_solve",
-            "description": (
-                "识别并自动完成验证码。\n"
-                "支持: 图片验证码 (image), 滑块拼图验证码 (slider)\n"
-                "slider 类型会自动识别拼图缺口位置并精确拖拽拼图块使其与缺口重合。\n"
-                "需要先用 captcha_detect 找到验证码元素，或手动指定 ref。"
-            ),
+            "description": "自动识别并填写图片验证码，或处理滑块验证码。默认启用；captcha_detect 发现验证码后应直接调用本工具，不要先要求用户手动输入。用户可通过 GEOAGENT_CAPTCHA_SOLVE_ENABLED=false 显式关闭。",
             "parameters": {
                 "type": "object",
                 "properties": {

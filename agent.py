@@ -3,13 +3,69 @@ import json
 import asyncio
 import traceback
 import re
+import html
 from typing import List, Dict, Any, Optional
 from dataclasses import dataclass, field
 from datetime import datetime
+from urllib.parse import urlparse
 from openai import OpenAI, AsyncOpenAI
 
 from tool_schemas import TOOLS_SCHEMA
 from tool_executor import ToolExecutor
+from sandbox_runtime import SandboxConfig
+
+
+def extract_reasoning_content(message: Any) -> str:
+    """Extract provider-specific reasoning text from OpenAI-compatible objects."""
+    if message is None:
+        return ""
+
+    def get_value(obj, key):
+        if isinstance(obj, dict):
+            return obj.get(key)
+        value = getattr(obj, key, None)
+        if value is not None:
+            return value
+        extra = getattr(obj, "model_extra", None)
+        if isinstance(extra, dict) and key in extra:
+            return extra.get(key)
+        model_dump = getattr(obj, "model_dump", None)
+        if callable(model_dump):
+            dumped = model_dump()
+            if isinstance(dumped, dict):
+                return dumped.get(key)
+        return None
+
+    def as_text(value) -> str:
+        if isinstance(value, str):
+            return value.strip()
+        model_dump = getattr(value, "model_dump", None)
+        if callable(model_dump):
+            return as_text(model_dump())
+        if isinstance(value, list):
+            parts = [as_text(item) for item in value]
+            return "\n".join(part for part in parts if part).strip()
+        if isinstance(value, dict):
+            for key in ("text", "content", "summary"):
+                text = as_text(value.get(key))
+                if text:
+                    return text
+        return ""
+
+    for key in ("reasoning_content", "thinking_content", "reasoning", "thinking"):
+        text = as_text(get_value(message, key))
+        if text:
+            return text
+    return ""
+
+
+def reasoning_request_kwargs(config) -> Dict[str, Any]:
+    """Pin deep thinking for Doubao Seed 2.0 instead of relying on API defaults."""
+    provider = getattr(config, "provider", "")
+    model = getattr(config, "model", "")
+    if provider == "doubao" and "seed-2" in model.lower():
+        return {"extra_body": {"thinking": {"type": "enabled"}}}
+    return {}
 
 
 # ============== .env 加载 ==============
@@ -86,6 +142,51 @@ MODEL_REGISTRY: Dict[str, ModelProvider] = {
         supports_vision=False, max_context_tokens=131072,
         note="Deepseek-V3",
     ),
+    "gpt-4o-mini": ModelProvider(
+        name="GPT-4o-mini", provider_key="openai",
+        api_key_env="OPENAI_API_KEY", base_url_env="OPENAI_BASE_URL",
+        model_env="OPENAI_MODEL",
+        default_base_url="https://api.openai.com/v1",
+        default_model="gpt-4o-mini",
+        supports_vision=False, max_context_tokens=128000,
+        note="OpenAI compact general-purpose model",
+    ),
+    "claude-sonnet-5": ModelProvider(
+        name="Claude Sonnet 5 (302.AI)", provider_key="302ai",
+        api_key_env="AI302_API_KEY", base_url_env="AI302_BASE_URL",
+        model_env="AI302_CLAUDE_SONNET_MODEL",
+        default_base_url="https://api.302ai.cn/v1",
+        default_model="claude-sonnet-5",
+        supports_vision=False, max_context_tokens=1000000,
+        note="Claude Sonnet 5 through the 302.AI OpenAI-compatible API",
+    ),
+    "claude-opus-4.8": ModelProvider(
+        name="Claude Opus 4.8 (302.AI)", provider_key="302ai",
+        api_key_env="AI302_API_KEY", base_url_env="AI302_BASE_URL",
+        model_env="AI302_CLAUDE_OPUS_MODEL",
+        default_base_url="https://api.302ai.cn/v1",
+        default_model="claude-opus-4-8",
+        supports_vision=False, max_context_tokens=1000000,
+        note="Claude Opus 4.8 through the 302.AI OpenAI-compatible API",
+    ),
+    "claude-haiku-4.5": ModelProvider(
+        name="Claude Haiku 4.5 (302.AI)", provider_key="302ai",
+        api_key_env="AI302_API_KEY", base_url_env="AI302_BASE_URL",
+        model_env="AI302_CLAUDE_HAIKU_MODEL",
+        default_base_url="https://api.302ai.cn/v1",
+        default_model="claude-haiku-4-5-20251001",
+        supports_vision=False, max_context_tokens=200000,
+        note="Claude Haiku 4.5 through the 302.AI OpenAI-compatible API",
+    ),
+    "mistral-large-302": ModelProvider(
+        name="Mistral Large 2512 (302.AI)", provider_key="302ai",
+        api_key_env="AI302_API_KEY", base_url_env="AI302_BASE_URL",
+        model_env="AI302_MISTRAL_MODEL",
+        default_base_url="https://api.302ai.cn/v1",
+        default_model="mistral-large-2512",
+        supports_vision=False, max_context_tokens=128000,
+        note="Mistral Large 2512 through the 302.AI OpenAI-compatible API",
+    ),
     "glm": ModelProvider(
         name="GLM-4-Plus", provider_key="glm",
         api_key_env="GLM_API_KEY", base_url_env="GLM_BASE_URL",
@@ -160,11 +261,13 @@ class AgentConfig:
     proxy_url: str = "http://127.0.0.1:7897"
     max_context_tokens: int = 0
     context_reserve_tokens: int = 8000
+    container_enabled: bool = False
 
     @classmethod
     def from_env(cls) -> 'AgentConfig':
         proxy_url = os.environ.get("GEOAGENT_PROXY_URL", "http://127.0.0.1:7897")
         proxy_enabled = os.environ.get("GEOAGENT_PROXY_ENABLED", "false").lower() in ("true", "1", "yes")
+        container_enabled = os.environ.get("GEOAGENT_EXEC_MODE", "disabled").strip().lower() == "container"
         return cls(
             provider=os.environ.get("GEOAGENT_DEFAULT_PROVIDER", "glm"),
             max_tokens=int(os.environ.get("GEOAGENT_MAX_TOKENS", "4096")),
@@ -176,6 +279,7 @@ class AgentConfig:
             proxy_enabled=proxy_enabled, proxy_url=proxy_url,
             max_context_tokens=int(os.environ.get("GEOAGENT_MAX_CONTEXT_TOKENS", "0")),
             context_reserve_tokens=int(os.environ.get("GEOAGENT_CONTEXT_RESERVE", "8000")),
+            container_enabled=container_enabled,
         )
 
     @property
@@ -209,6 +313,11 @@ class AgentConfig:
 # ============== 系统提示词 (v8.0 — 文本SOP + 空间感知DOM) ==============
 SYSTEM_PROMPT = """你是 GeoNavigator，一个专业的地理科学数据智能下载助手。当前时间: {current_time}
 当前使用模型: {model_name} ({model_id})
+
+## Tool Call Protocol
+- Use native API tool_calls only when calling tools.
+- Never print DSML/XML/pseudo tool-call markup in assistant text.
+- If a tool is needed, call the tool; if no tool call is possible, summarize without markup.
 
 ## 你的能力
 1. 搜索和发现地理数据  2. 下载数据文件  3. 浏览器自动化  4. FTP下载
@@ -287,18 +396,18 @@ browser(action="act", ref="e1", action_type="click")  → 操作元素
 - 实际页面元素可能有变化，需结合当前快照灵活调整
 - ★ 当任务成功完成后，系统将自动提炼本次操作轨迹生成/更新历史经验 SOP
 
-【本地数据核验规范】
-作为地球科学数据下载智能体，你必须验证已下载数据的正确性与完整性。
-1. 工具与环境认知：
-   - 当前宿主机的 Python 环境已预装 `h5py` 和 `netCDF4` 库。
-   - 针对 `.hdf`, `.hdf5`, `.h5`, `.nc` 等地球科学数据格式，你具备使用 Python 读取和核验的能力。
-2. 强制核验流程 (SOP)：
-   当目标数据文件下载完成后，你必须执行以下操作以闭环任务：
-   (a) 调用 `write_file` 工具，在当前任务目录下编写一个名为 `verify_data.py` 的 Python 脚本。
-   (b) 脚本需使用 `h5py` 或 `netCDF4` 以只读模式（'r'）打开下载的文件，尝试读取并 print 关键的全局属性（如时间范围、空间边界或简单的维度信息），若文件损坏则捕获并 print 异常。
-   (c) 调用 `exec` 工具，执行 `python verify_data.py`。
-   (d) 观测执行结果（stdout/stderr），确认文件未损坏且时空属性符合预期后，方可向用户输出最终的任务成功总结。若验证失败，需进行重试或报告具体错误。
-现在开始工作。"""
+[Local Data Validation Policy]
+As an Earth science data download agent, you must validate downloaded files before reporting task success.
+1. After a download completes, first call `validate_data_file(path="downloaded_filename")` for signature-based format identification and lightweight metadata validation.
+   - The tool reads file signatures first and does not rely only on file extensions.
+   - Common ESS formats include HDF4, HDF5, NetCDF classic, GeoTIFF/TIFF, ZIP/Shapefile bundles, JSON/GeoJSON, GRIB, GeoPackage, CSV, and TSV.
+   - Important: NASA `.hdf` files may be HDF4. Do not treat `h5py` error `file signature not found` as corruption by itself; HDF4 should be opened with `pyhdf` or at least validated by its HDF4 signature.
+2. Only when `validate_data_file` does not provide enough task-specific evidence, and the container backend is enabled, should you write `verify_data.py` with `write_file` and run it with `exec`. The `exec` tool never runs commands in the host shell.
+   - Current container script validation state: {container_status}. When disabled, do not call `exec`; continue with the built-in validation result.
+3. Choose the reader from the detected format: HDF4 -> `pyhdf`, HDF5 -> `h5py`, NetCDF -> `netCDF4`, GeoTIFF -> `rasterio` when available. If reading fails, report the detected format and concrete exception instead of saying the file is simply damaged.
+4. Before the final answer, confirm that the file is identifiable, not obviously corrupted, and that key metadata such as time, spatial range, variables, or layers matches the user request when possible.
+Now start work.
+"""
 
 # ★ 空间感知DOM 字段详解文档 (仅在 som_enabled=True 时注入)
 SOM_FIELDS_DOCS = """### ★ 空间感知DOM 字段详解
@@ -351,10 +460,13 @@ class GeoNavigator:
             workspace_dir=self.config.workspace_dir,
             memory_file=self.config.memory_file,
             proxy_url=self.config.effective_proxy,
+            sandbox_config=SandboxConfig.from_env(),
         )
+        self.tool_executor.set_container_enabled(self.config.container_enabled)
 
         self.messages: List[Dict[str, Any]] = []
-        self.stats = {"tool_calls": 0, "tokens_used": 0, "downloads": 0}
+        self.reasoning_trace: List[Dict[str, Any]] = []
+        self.stats = {"tool_calls": 0, "tokens_used": 0, "downloads": 0, "recovery_events": 0}
         self._ftp_dir_download_completed = False
         self._ftp_dir_download_info = {}
         self._http_small_download = None
@@ -363,6 +475,9 @@ class GeoNavigator:
         self._idle_rounds = 0
         self._recent_tool_calls: List[str] = []
         self._last_browser_url: str = ""
+        self._recovery_counts: Dict[str, int] = {}
+        self._trusted_domains = self._configured_trusted_domains()
+        self._step_budget_warning_sent = False
         self._context_before_trim: str = ""
 
         # ★ 任务计时统计
@@ -377,12 +492,14 @@ class GeoNavigator:
 
         # ★ 是否已执行过任务起始记忆检索
         self._memory_prefetch_done: bool = False
+        self._browser_static_hint_injected: bool = False
 
         # ★★★ 三路消融实验开关 ★★★
         self.som_enabled: bool = True      # 空间感知DOM 增强字段
         self.memory_enabled: bool = True   # 凭证与SOP记忆
         self.sop_enabled: bool = True      # SOP 注入
         self.auto_screenshot_enabled: bool = False  # 自动截图 (默认关闭)
+        self.container_enabled: bool = self.config.container_enabled
 
         self._refresh_system_prompt()
 
@@ -418,8 +535,15 @@ class GeoNavigator:
                 self.async_client = AsyncOpenAI(api_key=p.api_key, base_url=p.base_url)
                 print(f"🤖 模型: {p.name} ({p.model}) → {p.base_url} (无代理)")
         else:
-            self.client = OpenAI(**client_kwargs)
-            self.async_client = AsyncOpenAI(api_key=p.api_key, base_url=p.base_url)
+            import httpx
+            self.client = OpenAI(
+                **client_kwargs,
+                http_client=httpx.Client(trust_env=False),
+            )
+            self.async_client = AsyncOpenAI(
+                api_key=p.api_key, base_url=p.base_url,
+                http_client=httpx.AsyncClient(trust_env=False),
+            )
             print(f"🤖 模型: {p.name} ({p.model}) → {p.base_url}")
         budget = self.config.effective_max_context_tokens
         print(f"📊 Token 预算: {budget:,} (模型上限: {p.max_context_tokens:,})")
@@ -511,6 +635,7 @@ class GeoNavigator:
             ablation_section=ablation_section,
             som_fields_section=SOM_FIELDS_DOCS if self.som_enabled else "",
             som_decision_tree=SOM_DECISION_TREE if self.som_enabled else "",
+            container_status="ENABLED" if self.container_enabled else "DISABLED (default)",
         )
         if self.messages and self.messages[0]["role"] == "system":
             self.messages[0]["content"] = system_content
@@ -525,8 +650,17 @@ class GeoNavigator:
         self.tool_executor.sop_enabled = self.sop_enabled
         self.tool_executor.browser.som_enabled = self.som_enabled
         self.tool_executor.browser_router.auto_screenshot_enabled = self.auto_screenshot_enabled
+        self.tool_executor.set_container_enabled(self.container_enabled)
 
     # ==================== ★★★ 任务起始记忆预取 (v4.4 新增) ★★★ ====================
+
+    def set_container_enabled(self, enabled: bool) -> Dict[str, Any]:
+        """Enable or disable isolated custom-script validation at runtime."""
+        self.container_enabled = bool(enabled)
+        self.config.container_enabled = self.container_enabled
+        result = self.tool_executor.set_container_enabled(self.container_enabled)
+        self._refresh_system_prompt()
+        return result
 
     async def _prefetch_memory_for_task(self, user_message: str):
         """★ v8.0: 任务开始前主动检索凭证和文本SOP"""
@@ -584,6 +718,21 @@ class GeoNavigator:
             print(f"ℹ️ [记忆预取] 未找到相关记忆")
 
         self._memory_prefetch_done = True
+
+    def _mark_matched_sop_failed(self, note: str):
+        """Record negative runtime feedback for the currently matched distilled experience."""
+        if not self.memory_enabled:
+            return
+        try:
+            router = self.tool_executor.browser_router
+            if getattr(router, "_sop_matched", False) and getattr(router, "_matched_sop_key", ""):
+                self.tool_executor.memory.mark_sop_result(
+                    router._matched_sop_key,
+                    success=False,
+                    note=note,
+                )
+        except Exception as e:
+            print(f"⚠️ [SOP反馈] 失败记录写入异常: {e}")
 
     # ==================== ★★★ 任务结束处理 (v8.0: 触发文本SOP提炼) ★★★ ====================
 
@@ -654,9 +803,20 @@ class GeoNavigator:
         navigates = [t for t in trace if t.get("type") == "navigate"]
         actions = [t for t in trace if t.get("type") == "act"]
 
-        if not downloads and len(actions) < 3:
-            print(f"ℹ️ [SOP提炼] 无下载且操作少于3步, 不足以生成 SOP")
+        if not downloads:
+            self._mark_matched_sop_failed(
+                "task ended without a completed download; skip trajectory distillation"
+            )
+            print(f"ℹ️ [SOP提炼] 未检测到下载完成事件, 跳过经验提炼")
             return
+
+        if router._sop_matched and getattr(router, "_matched_sop_key", ""):
+            self.tool_executor.memory.mark_sop_result(
+                router._matched_sop_key,
+                success=True,
+                note="task completed with matched SOP",
+            )
+
 
         # 确定目标 URL pattern
         target_url = router._sop_target_url or ""
@@ -790,7 +950,8 @@ guide_text 要求:
             print(f"⚠️ [任务结束] 处理失败: {e}")
         self._print_task_stats()
         self.messages = []
-        self.stats = {"tool_calls": 0, "tokens_used": 0, "downloads": 0}
+        self.reasoning_trace = []
+        self.stats = {"tool_calls": 0, "tokens_used": 0, "downloads": 0, "recovery_events": 0}
         self.tool_executor.short_memory.clear()
         self._ftp_dir_download_completed = False
         self._ftp_dir_download_info = {}
@@ -799,24 +960,58 @@ guide_text 要求:
         self._idle_rounds = 0
         self._recent_tool_calls = []
         self._last_browser_url = ""
+        self._recovery_counts = {}
+        self._trusted_domains = self._configured_trusted_domains()
+        self._step_budget_warning_sent = False
+        self.tool_executor.browser._page_state_signatures.clear()
         self._task_start_time = None
         self._first_download_time = None
         self._last_ctx_fingerprint = ""
         self._sop_evolved_this_task = False
         self._memory_prefetch_done = False  # ★ 重置预取标记
+        self._browser_static_hint_injected = False
         # ★ v8.0: 重置 SOP 状态追踪
         router = self.tool_executor.browser_router
         router._sop_matched = False
         router._sop_target_url = ""
         router._sop_match_reason = ""
+        router._matched_sop_key = ""
         router._navigate_timestamp = ""
+        router._last_context_injection_key = ""
+        router._last_context_injection_signature = ""
         self._refresh_system_prompt()
 
     def start_new_task(self, description: str = ""):
         self._current_user_task = description
+        self.reasoning_trace = []
+        self._idle_rounds = 0
+        self._recent_tool_calls = []
+        self._last_browser_url = ""
+        self._recovery_counts = {}
+        self._trusted_domains = self._configured_trusted_domains()
+        self._step_budget_warning_sent = False
+        self.tool_executor.browser._page_state_signatures.clear()
         self._sop_evolved_this_task = False
         self._memory_prefetch_done = False  # ★ 新任务重置预取
+        self._browser_static_hint_injected = False
+        router = self.tool_executor.browser_router
+        router._last_context_injection_key = ""
+        router._last_context_injection_signature = ""
+        router._matched_sop_key = ""
         return self.tool_executor.task_manager.start_new_task(description)
+
+    def _record_reasoning(self, content: str):
+        """Record model reasoning for UI display without reinjecting it into context."""
+        content = (content or "").strip()
+        if not content:
+            return
+        self.reasoning_trace.append({
+            "timestamp": datetime.now().isoformat(),
+            "provider": self.config.provider,
+            "model": self.config.model,
+            "content": content,
+        })
+        self.reasoning_trace = self.reasoning_trace[-200:]
 
     async def close(self):
         await self._on_task_complete()
@@ -989,7 +1184,7 @@ guide_text 要求:
                     del d[key]
                     changed = True
 
-            # ★ 保留 layout_summary (空间感知DOM 关键字段, 仅 som_enabled 时有值)
+
 
             result = json.dumps(d, ensure_ascii=False) if changed else res
             if len(result) > 10000:
@@ -997,6 +1192,118 @@ guide_text 要求:
             return result
         except Exception:
             return res[:5000] if len(res) > 5000 else res
+
+    def _drop_historical_dom_results(self):
+        """Keep only the newest DOM-bearing tool result in conversation history."""
+        latest_dom_kept = False
+        for msg in reversed(self.messages):
+            if msg.get("role") != "tool":
+                continue
+            content = msg.get("content", "")
+            if not isinstance(content, str):
+                continue
+            try:
+                data = json.loads(content)
+            except Exception:
+                continue
+            if not isinstance(data, dict) or "elements" not in data:
+                continue
+            if not latest_dom_kept:
+                latest_dom_kept = True
+                continue
+            element_count = data.get("total_count")
+            if element_count is None and isinstance(data.get("elements"), dict):
+                element_count = len(data["elements"])
+            compact = {
+                "success": data.get("success", True),
+                "_dom_pruned": True,
+                "message": "Historical DOM removed; only the latest snapshot keeps elements.",
+                "url": data.get("url", ""),
+                "title": data.get("title", ""),
+                "total_count": element_count or 0,
+            }
+            if data.get("login_form_detected"):
+                compact["login_form_detected"] = True
+            if data.get("focus_mode"):
+                compact["focus_mode"] = True
+                compact["focus_selector"] = data.get("focus_selector", "")
+            msg["content"] = json.dumps(compact, ensure_ascii=False)
+
+    def _build_browser_followup_message(self, current_url: str) -> str:
+        """Build the short browser follow-up message; static field docs appear once."""
+        text_inject = (
+            f"[System] Browser action finished.\nCurrent URL: {current_url}\n"
+            f"Use the latest browser tool result elements to judge page state."
+        )
+        if not self._browser_static_hint_injected:
+            if self.som_enabled:
+                text_inject += (
+                    "\nOne-time note: elements may include position/context/has_bg/"
+                    "layout_summary Spatial-Aware DOM fields. This fixed field "
+                    "explanation will not be repeated."
+                )
+            text_inject += "\nIf a click does not navigate, take another snapshot to inspect any panel or dialog."
+            self._browser_static_hint_injected = True
+        if self._pending_text_injection:
+            text_inject += f"\n\n[Important reference]\n{self._pending_text_injection}"
+        return text_inject
+
+    def _extract_text_tool_calls(self, content: str):
+        """Convert model-emitted DSML/text tool markup into real tool calls."""
+        if not content or "invoke name=" not in content:
+            return content, []
+
+        allowed = {
+            item.get("function", {}).get("name", "")
+            for item in TOOLS_SCHEMA
+            if item.get("type") == "function"
+        }
+        calls = []
+        invoke_re = re.compile(
+            r'<[^>]*?invoke\s+name=["\']([^"\']+)["\'][^>]*>(.*?)</[^>]*?invoke\s*>',
+            re.IGNORECASE | re.DOTALL,
+        )
+        param_re = re.compile(
+            r'<[^>]*?parameter\s+name=["\']([^"\']+)["\'][^>]*>(.*?)</[^>]*?parameter\s*>',
+            re.IGNORECASE | re.DOTALL,
+        )
+
+        for idx, match in enumerate(invoke_re.finditer(content)):
+            name = match.group(1).strip()
+            if name not in allowed:
+                continue
+            body = match.group(2)
+            args = {}
+            for pm in param_re.finditer(body):
+                key = pm.group(1).strip()
+                val = html.unescape(pm.group(2)).strip()
+                if key == "timeout":
+                    try:
+                        val = int(val)
+                    except Exception:
+                        pass
+                args[key] = val
+            calls.append({
+                "id": f"call_text_{int(datetime.now().timestamp() * 1000)}_{idx}",
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": json.dumps(args, ensure_ascii=False),
+                },
+            })
+
+        if not calls:
+            return content, []
+
+        cleaned = re.sub(
+            r'<[^>]*?tool_calls[^>]*>.*?</[^>]*?tool_calls\s*>' ,
+            '',
+            content,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        cleaned = invoke_re.sub('', cleaned)
+        cleaned = re.sub(r'\n{3,}', '\n\n', cleaned).strip()
+        return cleaned, calls
 
     def _trim_messages_safely(self):
         if len(self.messages) <= 5:
@@ -1082,6 +1389,219 @@ guide_text 要求:
         if ablation:
             print(f"  🧪 消融: {', '.join(ablation)}")
 
+    # ==================== 执行监测与恢复 ====================
+
+    @staticmethod
+    def _domain_from_url(url: str) -> str:
+        try:
+            return (urlparse(url or "").hostname or "").lower().strip(".")
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _configured_trusted_domains() -> set:
+        configured = os.environ.get(
+            "GEOAGENT_TRUSTED_NAVIGATION_DOMAINS", "nasa.gov"
+        )
+        return {
+            item.strip().lower().strip(".")
+            for item in configured.split(",")
+            if item.strip()
+        }
+
+    def _is_trusted_domain(self, domain: str) -> bool:
+        domain = (domain or "").lower().strip(".")
+        if not domain:
+            return False
+        return any(
+            domain == trusted
+            or domain.endswith("." + trusted)
+            or trusted.endswith("." + domain)
+            for trusted in self._trusted_domains
+        )
+
+    @staticmethod
+    def _add_diagnostic(data: Dict[str, Any], code: str, message: str,
+                        recoverable: bool = True):
+        diagnostics = data.setdefault("diagnostics", [])
+        if any(item.get("code") == code for item in diagnostics if isinstance(item, dict)):
+            return
+        diagnostics.append({
+            "code": code,
+            "message": message,
+            "recoverable": recoverable,
+        })
+
+    async def _monitor_and_recover(self, tool_name: str, arguments: Dict[str, Any],
+                                   result: str) -> str:
+        """Diagnose tool outcomes and perform bounded browser recovery."""
+        if tool_name != "browser":
+            return result
+
+        try:
+            data = json.loads(result)
+        except Exception:
+            return result
+        if not isinstance(data, dict):
+            return result
+
+        arguments = arguments or {}
+        action = arguments.get("action", "")
+        requested_domain = self._domain_from_url(arguments.get("url", ""))
+        result_domain = self._domain_from_url(data.get("url", ""))
+
+        if action == "navigate":
+            if requested_domain:
+                self._trusted_domains.add(requested_domain)
+            if result_domain:
+                self._trusted_domains.add(result_domain)
+
+        error = str(data.get("error", ""))
+        error_lower = error.lower()
+        if not data.get("success", True):
+            if "ref" in error_lower and (
+                "snapshot" in error_lower or "过期" in error or "不存在" in error
+            ):
+                self._add_diagnostic(
+                    data, "STALE_REF",
+                    "The element reference is stale; refresh the page snapshot before retrying."
+                )
+            elif any(token in error_lower for token in (
+                "err_connection", "err_timed_out", "navigation failed",
+                "timeout", "network", "连接",
+            )):
+                self._add_diagnostic(
+                    data, "NETWORK_FAILURE",
+                    "The browser operation failed after the built-in network retry.",
+                )
+            else:
+                self._add_diagnostic(
+                    data, "ACTION_FAILED", "The browser action failed."
+                )
+
+        message = str(data.get("message", ""))
+        if "未检测到下载启动" in message or "download did not start" in message.lower():
+            self._add_diagnostic(
+                data, "DOWNLOAD_NOT_TRIGGERED",
+                "A download-like page opened, but no browser download event was captured."
+            )
+
+        if data.get("cross_domain_navigation"):
+            destination = str(data.get("to_domain") or result_domain)
+            if destination and not self._is_trusted_domain(destination):
+                self._add_diagnostic(
+                    data, "UNEXPECTED_DOMAIN",
+                    f"The action navigated to an untrusted domain: {destination}."
+                )
+
+        diagnostics = [
+            item for item in data.get("diagnostics", [])
+            if isinstance(item, dict) and item.get("code")
+        ]
+        codes = {item["code"] for item in diagnostics}
+        recovery_code = next(
+            (code for code in (
+                "STALE_REF", "UNEXPECTED_DOMAIN", "VALUE_MISMATCH",
+                "DOWNLOAD_NOT_TRIGGERED", "NO_STATE_CHANGE", "ACTION_FAILED",
+            ) if code in codes),
+            None,
+        )
+        if not recovery_code:
+            if "NETWORK_FAILURE" in codes:
+                data["recovery_instruction"] = (
+                    "Check connectivity or proxy state before issuing a new navigation."
+                )
+            return json.dumps(data, ensure_ascii=False, indent=2)
+
+        attempt = self._recovery_counts.get(recovery_code, 0) + 1
+        self._recovery_counts[recovery_code] = attempt
+        if attempt > 2:
+            data["recovery"] = {
+                "code": recovery_code,
+                "status": "exhausted",
+                "attempt": attempt - 1,
+                "instruction": (
+                    "Automatic recovery is exhausted. Replan with a different "
+                    "interaction path or report the blocking state."
+                ),
+            }
+            return json.dumps(data, ensure_ascii=False, indent=2)
+
+        recovery = {
+            "code": recovery_code,
+            "attempt": attempt,
+            "status": "observed",
+        }
+
+        if recovery_code == "UNEXPECTED_DOMAIN" and data.get("external_link"):
+            back_raw = await self.tool_executor.execute_tool(
+                "browser", {"action": "back"}
+            )
+            try:
+                back_data = json.loads(back_raw)
+            except Exception:
+                back_data = {"success": False, "error": back_raw[:300]}
+            recovery["back"] = {
+                "success": bool(back_data.get("success")),
+                "url": back_data.get("url", ""),
+                "error": back_data.get("error", ""),
+            }
+            if back_data.get("success"):
+                data["recovered_to_safe_state"] = True
+                recovery["status"] = "returned_to_previous_page"
+        elif recovery_code == "UNEXPECTED_DOMAIN":
+            recovery["status"] = "confirmation_required"
+            recovery["instruction"] = (
+                "The destination may be a legitimate authentication domain. "
+                "Confirm its relevance before continuing."
+            )
+            data["recovery"] = recovery
+            self.stats["recovery_events"] = self.stats.get("recovery_events", 0) + 1
+            return json.dumps(data, ensure_ascii=False, indent=2)
+
+        snapshot_raw = await self.tool_executor.execute_tool(
+            "browser", {"action": "snapshot"}
+        )
+        try:
+            snapshot = json.loads(snapshot_raw)
+        except Exception:
+            snapshot = {"success": False, "error": snapshot_raw[:300]}
+
+        recovery["snapshot_success"] = bool(snapshot.get("success"))
+        if snapshot.get("success"):
+            for key in (
+                "elements", "total_count", "type_counts", "url", "title",
+                "login_form_detected", "layout_summary", "interaction_hints",
+                "site_operation_guide", "stored_credentials_found",
+                "login_hint", "credentials_hint",
+                "_hint",
+            ):
+                if key in snapshot:
+                    data[key] = snapshot[key]
+            self._last_browser_url = snapshot.get("url", self._last_browser_url)
+            recovery["snapshot_state_signature"] = snapshot.get(
+                "state_signature", ""
+            )
+            recovery["snapshot_state_changed"] = snapshot.get(
+                "state_changed", False
+            )
+            recovery["status"] = (
+                recovery["status"]
+                if recovery["status"] == "returned_to_previous_page"
+                else "fresh_snapshot_captured"
+            )
+            recovery["instruction"] = (
+                "Use only the fresh element references in this result and choose "
+                "a different action if the page state is unchanged."
+            )
+        else:
+            recovery["status"] = "snapshot_failed"
+            recovery["error"] = snapshot.get("error", "")
+
+        data["recovery"] = recovery
+        self.stats["recovery_events"] = self.stats.get("recovery_events", 0) + 1
+        return json.dumps(data, ensure_ascii=False, indent=2)
+
     # ==================== 防空转 ====================
 
     def _make_tool_signature(self, tool_name: str, args: Dict[str, Any]) -> str:
@@ -1108,21 +1628,46 @@ guide_text 要求:
         if len(self._recent_tool_calls) >= 3:
             last3 = self._recent_tool_calls[-3:]
             if last3[0] == last3[1] == last3[2] and last3[0]:
-                return "[系统警告⚠️] 检测到连续3轮相同工具调用，请立即改变策略！"
+                return "[执行诊断: LOOP_DETECTED] 检测到连续3轮相同工具调用，请根据最新页面状态重新规划。"
         if self._idle_rounds >= 5:
-            return f"[系统警告⚠️] 已连续 {self._idle_rounds} 轮无进展，请改变策略或报告困难。"
+            return f"[执行诊断: NO_PROGRESS] 已连续 {self._idle_rounds} 轮无可验证进展，请改变策略或报告阻塞原因。"
         if len(self._recent_tool_calls) >= 4:
             last4 = self._recent_tool_calls[-4:]
             if all("snapshot" in sig for sig in last4):
-                return "[系统警告⚠️] 连续4轮 snapshot，请根据已有结果直接操作！"
+                return "[执行诊断: SNAPSHOT_LOOP] 连续4轮页面快照未形成有效操作，请根据最新快照重新规划。"
         return None
 
     def _check_progress(self, tool_name: str, result: str, arguments: Dict = None):
+        """Update no-progress counters from observable state changes only."""
         has_progress = False
         arguments = arguments or {}
         try:
-            d = json.loads(result)
-            if not d.get("success", True):
+            data = json.loads(result)
+            diagnostics = data.get("diagnostics", [])
+            diagnostic_codes = {
+                item.get("code")
+                for item in diagnostics
+                if isinstance(item, dict) and item.get("code")
+            }
+
+            if not data.get("success", True):
+                recovery_status = (
+                    data.get("recovery", {}).get("status")
+                    if isinstance(data.get("recovery"), dict)
+                    else ""
+                )
+                recoverable = (
+                    recovery_status != "exhausted"
+                    and bool(diagnostic_codes & {
+                        "STALE_REF", "NO_STATE_CHANGE", "VALUE_MISMATCH",
+                        "DOWNLOAD_NOT_TRIGGERED", "UNEXPECTED_DOMAIN",
+                        "ACTION_FAILED",
+                    })
+                )
+                if tool_name == "browser" and not recoverable:
+                    self._mark_matched_sop_failed(
+                        f"browser action failed: {str(data.get('error', 'unknown'))[:300]}"
+                    )
                 self._idle_rounds += 1
                 return
 
@@ -1131,33 +1676,73 @@ guide_text 要求:
                 if not self._first_download_time:
                     self._first_download_time = datetime.now()
                     if self._task_start_time:
-                        print(f"🎯 [首次下载] 从任务开始到首次下载: "
-                              f"{(self._first_download_time - self._task_start_time).total_seconds():.1f}s")
+                        print(
+                            f"🎯 [首次下载] 从任务开始到首次下载: "
+                            f"{(self._first_download_time - self._task_start_time).total_seconds():.1f}s"
+                        )
             elif tool_name == "browser":
                 action = arguments.get("action", "")
-                if action == "navigate":
-                    new_url = d.get("url", "")
-                    if new_url and new_url != self._last_browser_url:
-                        has_progress = True
-                        self._last_browser_url = new_url
-                elif action == "act":
-                    if d.get("navigated") or d.get("url_changed"):
-                        has_progress = True
-                        self._last_browser_url = d.get("url", "")
-                    elif d.get("downloads"):
-                        has_progress = True
-                    else:
-                        has_progress = True
-                elif action == "click_download" and d.get("success"):
+                browser_downloads = data.get("downloads") or []
+                if browser_downloads:
                     has_progress = True
-                    # ★ v7.1 修复: click_download 成功时也记录首次下载时间
-                    if d.get("filename") and not self._first_download_time:
+                    if not self._first_download_time:
                         self._first_download_time = datetime.now()
                         if self._task_start_time:
-                            print(f"🎯 [首次下载] 从任务开始到首次下载: "
-                                  f"{(self._first_download_time - self._task_start_time).total_seconds():.1f}s")
+                            print(
+                                f"[first download] elapsed: "
+                                f"{(self._first_download_time - self._task_start_time).total_seconds():.1f}s"
+                            )
+                elif action == "navigate":
+                    new_url = data.get("url", "")
+                    has_progress = bool(
+                        data.get("state_changed")
+                        or (new_url and new_url != self._last_browser_url)
+                    )
+                    if new_url:
+                        self._last_browser_url = new_url
+                elif action == "act":
+                    has_progress = bool(
+                        data.get("navigated")
+                        or data.get("url_changed")
+                        or data.get("state_changed")
+                        or data.get("value_verified") is True
+                        or data.get("_new_tab_content")
+                        or data.get("recovered_to_safe_state")
+                    )
+                    if data.get("url"):
+                        self._last_browser_url = data["url"]
                 elif action == "snapshot":
-                    has_progress = True
+                    has_progress = bool(data.get("state_changed"))
+                    if data.get("url"):
+                        self._last_browser_url = data["url"]
+                elif action in ("back", "forward", "reload", "focus_tab"):
+                    has_progress = bool(
+                        data.get("state_changed")
+                        or data.get("url_changed")
+                        or data.get("recovered_to_safe_state")
+                        or (
+                            data.get("url")
+                            and data.get("url") != self._last_browser_url
+                        )
+                    )
+                    if data.get("url"):
+                        self._last_browser_url = data["url"]
+                elif action == "click_download":
+                    has_progress = bool(
+                        data.get("filename") or data.get("downloads")
+                    )
+                    if has_progress and not self._first_download_time:
+                        self._first_download_time = datetime.now()
+                        if self._task_start_time:
+                            print(
+                                f"[first download] elapsed: "
+                                f"{(self._first_download_time - self._task_start_time).total_seconds():.1f}s"
+                            )
+            elif tool_name in (
+                "write_file", "exec", "read_file", "list_dir",
+                "validate_data_file", "task_summary", "get_datetime",
+            ):
+                has_progress = True
             elif tool_name == "memory_store":
                 has_progress = True
         except Exception:
@@ -1171,17 +1756,29 @@ guide_text 要求:
     def _format_tool_result(self, result: str, tool_name: str) -> str:
         try:
             data = json.loads(result)
+            diagnostics = [
+                item.get("code")
+                for item in data.get("diagnostics", [])
+                if isinstance(item, dict) and item.get("code")
+            ]
+            diagnostic_label = ",".join(diagnostics[:2])
             if not data.get('success', True):
-                return f"❌ {tool_name}: {data.get('error', '')[:80]}"
+                suffix = f" [{diagnostic_label}]" if diagnostic_label else ""
+                return f"❌ {tool_name}: {data.get('error', '')[:80]}{suffix}"
             if tool_name == "browser":
+                if diagnostics:
+                    recovery = data.get("recovery", {})
+                    status = recovery.get("status", "") if isinstance(recovery, dict) else ""
+                    status_text = f" → {status}" if status else ""
+                    return f"⚠️ browser: {diagnostic_label}{status_text}"
                 action = data.get("action", "")
                 url = data.get("url", "")[:40]
+                if "downloads" in data:
+                    return f"⬇ 下载 {len(data['downloads'])} 个文件"
                 if "total_count" in data:
                     return f"👁️ {data['total_count']} 元素 (空间感知DOM)"
                 if "navigated" in data:
                     return f"🌐 → {url}"
-                if "downloads" in data:
-                    return f"⬇ 下载 {len(data['downloads'])} 个文件"
                 if "tabs" in data:
                     return f"📑 {data.get('count', 0)} 个标签页"
                 return f"✅ browser.{action}"
@@ -1287,6 +1884,16 @@ guide_text 要求:
 
         while tool_rounds < self.config.max_tool_rounds:
             tool_rounds += 1
+            remaining_rounds = self.config.max_tool_rounds - tool_rounds
+            if remaining_rounds <= 5 and not self._step_budget_warning_sent:
+                self.messages.append({
+                    "role": "user",
+                    "content": (
+                        f"[执行监测: STEP_BUDGET_LOW] 仅剩 {remaining_rounds} 个工具轮次。"
+                        "请核对当前目标、已完成节点和阻塞原因；停止重复操作，必要时改用其他路径。"
+                    ),
+                })
+                self._step_budget_warning_sent = True
             self._trim_messages_safely()
 
             try:
@@ -1295,14 +1902,18 @@ guide_text 要求:
                         model=self.config.model, messages=self.messages,
                         tools=TOOLS_SCHEMA, max_tokens=self.config.max_tokens,
                         temperature=self.config.temperature, stream=True,
+                        **reasoning_request_kwargs(self.config),
                     )
-                    collected_content, collected_tool_calls = "", []
+                    collected_content, collected_reasoning, collected_tool_calls = "", "", []
                     for chunk in response:
                         if not chunk.choices:
                             continue
                         delta = chunk.choices[0].delta
                         if not delta:
                             continue
+                        reasoning_delta = extract_reasoning_content(delta)
+                        if reasoning_delta:
+                            collected_reasoning += reasoning_delta
                         if delta.content:
                             collected_content += delta.content
                             on_token(delta.content)
@@ -1327,9 +1938,11 @@ guide_text 要求:
                         model=self.config.model, messages=self.messages,
                         tools=TOOLS_SCHEMA, max_tokens=self.config.max_tokens,
                         temperature=self.config.temperature, stream=False,
+                        **reasoning_request_kwargs(self.config),
                     )
                     msg = response.choices[0].message
                     collected_content = msg.content or ""
+                    collected_reasoning = extract_reasoning_content(msg)
                     collected_tool_calls = []
                     if msg.tool_calls:
                         for tc in msg.tool_calls:
@@ -1343,6 +1956,13 @@ guide_text 要求:
                     if hasattr(response, 'usage') and response.usage:
                         self.stats["tokens_used"] += response.usage.total_tokens
 
+                if not collected_tool_calls:
+                    collected_content, text_tool_calls = self._extract_text_tool_calls(collected_content or "")
+                    if text_tool_calls:
+                        collected_tool_calls = text_tool_calls
+
+                if collected_reasoning:
+                    self._record_reasoning(collected_reasoning)
                 asst = {"role": "assistant", "content": collected_content or ""}
                 if collected_tool_calls:
                     asst["tool_calls"] = collected_tool_calls
@@ -1386,6 +2006,8 @@ guide_text 要求:
                 except Exception as e:
                     res = json.dumps({"success": False, "error": str(e)}, ensure_ascii=False)
 
+                res = await self._monitor_and_recover(tn, ta, res)
+
                 if tn in ("download", "ftp_download", "ftp_download_dir"):
                     try:
                         d = json.loads(res)
@@ -1399,15 +2021,14 @@ guide_text 要求:
                                 }
                     except Exception:
                         pass
-                elif tn == "browser" and ta.get("action") in ("click_download", "act"):
+                elif tn == "browser":
                     try:
                         d = json.loads(res)
-                        # ★ v7.1 修复: act 返回 {"downloads": [...]} 列表格式
-                        if d.get("downloads"):
-                            self.stats["downloads"] += len(d["downloads"])
+                        browser_downloads = d.get("downloads") or []
+                        if browser_downloads:
+                            self.stats["downloads"] += len(browser_downloads)
                             if not self._first_download_time:
                                 self._first_download_time = datetime.now()
-                        # ★ v7.1 修复: click_download 返回扁平格式 {"success":true, "filename":...}
                         elif (ta.get("action") == "click_download"
                               and d.get("success")
                               and d.get("filename")):
@@ -1428,11 +2049,14 @@ guide_text 要求:
                     on_tool_end(tn, self._format_tool_result(res, tn))
 
                 self._check_progress(tn, res, ta)
+                slimmed_result = self._slim_result(res)
                 self.messages.append({
                     "role": "tool",
                     "tool_call_id": tc["id"],
-                    "content": self._slim_result(res),
+                    "content": slimmed_result,
                 })
+                if tn == "browser":
+                    self._drop_historical_dom_results()
 
                 # ★ v5.1: 调用以触发文本注入 (_pending_text_injection)，返回值始终为 None
                 self._extract_vision_payload(res, tn, ta)
@@ -1452,10 +2076,12 @@ guide_text 要求:
                             temperature=self.config.temperature, stream=False,
                         )
                         sc = sr.choices[0].message.content or ""
+                        sc, _blocked_text_calls = self._extract_text_tool_calls(sc)
                         self.messages.append({"role": "assistant", "content": sc})
                         full_response += "\n\n⚠️ **任务遇到困难**\n\n" + sc
                     except Exception:
                         full_response += "\n\n⚠️ 任务反复尝试未能成功。"
+                    self._mark_matched_sop_failed("task stopped after repeated no-progress warnings")
                     break
 
             # ★★★ v5.1: 统一文本注入 (纯语言模型模式，不再发送图片) ★★★
@@ -1466,24 +2092,9 @@ guide_text 要求:
                 ]
                 has_browser = any(tn == "browser" for tn in tool_names)
                 if has_browser:
-                    current_url = self._last_browser_url or "(未知)"
-                    text_inject = (
-                        f"[系统提示] 浏览器操作完毕，纯文本模式。"
-                        f"\n当前URL: {current_url}"
-                        f"\n请依赖工具返回的 JSON 结果中的 elements 列表判断状态。"
+                    text_inject = self._build_browser_followup_message(
+                        self._last_browser_url or "(unknown)"
                     )
-                    if self.som_enabled:
-                        text_inject += (
-                            f"\n★ 每个元素包含以下 空间感知DOM 字段:"
-                            f"\n  - position: '(x,y) 宽x高' 表示元素在页面上的像素坐标和尺寸"
-                            f"\n  - context: 元素所在区域 (dialog=弹窗, nav=导航, form=表单, header=头部)"
-                            f"\n  - has_bg: 有醒目背景色的按钮 (通常是主操作按钮)"
-                            f"\n  - layout_summary: 页面整体布局概览"
-                        )
-                    text_inject += "\n点击按钮后如果没有跳转，说明弹出了面板，需要再次 snapshot。"
-                    # ★ 追加 SOP/凭证等文本信息
-                    if self._pending_text_injection:
-                        text_inject += f"\n\n📖 【重要参考信息】\n{self._pending_text_injection}"
                     self.messages.append({"role": "user", "content": text_inject})
                 elif self._pending_text_injection:
                     self.messages.append({
@@ -1504,9 +2115,12 @@ guide_text 要求:
                 })
 
         if tool_rounds >= self.config.max_tool_rounds and collected_tool_calls:
+            task_failed_by_limit = self.stats.get("downloads", 0) <= 0
+            if task_failed_by_limit:
+                self._mark_matched_sop_failed("task stopped because the tool-round limit was reached before any download completed")
             self.messages.append({
                 "role": "user",
-                "content": "[系统提示:工具轮数耗尽,请总结。]",
+                "content": "[执行诊断: STEP_BUDGET_EXHAUSTED] 工具轮数耗尽，请总结当前完成状态和阻塞原因。",
             })
             try:
                 sr = self.client.chat.completions.create(
@@ -1515,11 +2129,13 @@ guide_text 要求:
                     temperature=self.config.temperature, stream=False,
                 )
                 sc = sr.choices[0].message.content or ""
+                sc, _blocked_text_calls = self._extract_text_tool_calls(sc)
                 self.messages.append({"role": "assistant", "content": sc})
                 full_response += "\n\n📋 **任务总结**\n\n" + sc
             except Exception:
                 full_response += f"\n\n⚠️ 工具轮数耗尽({self.config.max_tool_rounds})。"
-            await self._on_task_complete()
+            if not task_failed_by_limit:
+                await self._on_task_complete()
 
         self._print_task_stats()
         return full_response
