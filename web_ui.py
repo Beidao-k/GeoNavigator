@@ -19,7 +19,7 @@ from agent import (
 )
 from tool_schemas import TOOLS_SCHEMA
 
-# ============== Agent ==============
+# Agent
 
 _agent: Optional[GeoNavigator] = None
 
@@ -41,7 +41,7 @@ def run_async(coro):
     return loop.run_until_complete(coro)
 
 
-# ============== 模型切换 ==============
+# 模型切换
 
 def do_switch_model(choice: str):
     provider_key = parse_provider_choice(choice)
@@ -67,7 +67,7 @@ def get_current_model_choice() -> str:
     return get_provider_choices()[0]
 
 
-# ============== 代理设置 ==============
+# 代理设置
 
 def do_set_proxy(proxy_url: str, proxy_enabled: bool):
     agent = get_agent()
@@ -162,7 +162,7 @@ def do_test_proxy():
     return "\n".join(lines)
 
 
-# ============== ★ 工具预览 ==============
+# 工具预览
 
 def _tp(name, args):
     if name == "browser":
@@ -220,7 +220,7 @@ def _tp(name, args):
     return m.get(name, lambda a: str(a)[:35])(args)
 
 
-# ============== 思考动画 + 面板 ==============
+# 思考动画 + 面板
 
 THINKING_ANIM = (
     '<div style="display:inline-flex;align-items:center;gap:8px;padding:6px 0;">'
@@ -262,7 +262,7 @@ def _think_html(steps, expanded=False):
         f'🔧 {label} ({tool_count} 步)</summary>{body}</details>'
     )
 
-# ============== 核心对话 ==============
+# 对话
 
 def user_submit(user_message, history):
     if not user_message or not user_message.strip():
@@ -285,7 +285,7 @@ async def chat_process(saved_message, history):
     if not getattr(agent, '_task_start_time', None):
         agent._task_start_time = datetime.now()
 
-    # ★ 同步模块开关
+    # 同步模块开关
     agent._sync_ablation_to_executor()
     agent._refresh_system_prompt()
 
@@ -388,7 +388,7 @@ async def chat_process(saved_message, history):
                 break
 
             vision_payload = None
-            # ★ 重置待注入文本
+            # 重置待注入文本
             agent._pending_text_injection = ""
 
             for tc in tc_list:
@@ -558,7 +558,7 @@ async def chat_process(saved_message, history):
         pass
 
     yield history, get_status()
-# ============== 下载管理面板 ==============
+# 下载管理面板
 
 def _fmt_size(size_bytes: int) -> str:
     if size_bytes < 1024: return f"{size_bytes} B"
@@ -629,7 +629,6 @@ def get_download_panel():
         lines.append('*暂无下载文件*')
         return "\n".join(lines)
 
-    # 【修改点 1】: 文件管理后面显示当前下载目录地址
     lines.append(f'<div style="font-weight:600;margin:8px 0 4px 0;">📁 文件管理 <span style="font-size:0.8em;font-weight:normal;color:#64748b;">({downloads_dir.absolute()})</span></div>')
 
     for d in dirs:
@@ -684,7 +683,6 @@ def get_download_panel():
             try:
                 sf_size = _fmt_size(sf.stat().st_size)
                 rel = sf.relative_to(d)
-                # 【修改点 2】: 文件夹内的每个文件后面追加绝对地址 sf.absolute()
                 if len(rel.parts) > 1:
                     lines.append(f'<div style="color:#64748b;">📄 <code>{rel}</code> — {sf_size} <span style="color:#94a3b8;">({sf.absolute()})</span></div>')
                 else:
@@ -709,14 +707,13 @@ def get_download_panel():
 
     for f in loose_files:
         try:
-            # 【修改点 3】: 根目录下的独立文件后面追加绝对地址 f.absolute()
             lines.append(f'<div style="font-size:0.85em;margin:2px 0;">📄 <code>{f.name}</code> — {_fmt_size(f.stat().st_size)} <span style="color:#94a3b8;">({f.absolute()})</span></div>')
         except Exception:
             pass
 
     return "\n".join(lines)
 
-# ============== 侧边栏状态 ==============
+# 侧边栏状态
 
 def get_status():
     a = get_agent()
@@ -763,7 +760,7 @@ def get_status():
     if td:
         lines.append(f"📁 任务: `{Path(td).name}`")
 
-    # ★★★ 模块设置状态 ★★★
+    # 模块设置状态
     agent = get_agent()
     modules_off = []
     if not getattr(agent, "som_enabled", True): modules_off.append("TextSoM=OFF")
@@ -784,7 +781,7 @@ def do_newtask():
     return get_status(), get_download_panel()
 
 
-# ============== ★★★ 模块设置 ★★★ ==============
+# 模块设置
 
 def do_toggle_som(enabled: bool):
     agent = get_agent()
@@ -846,7 +843,7 @@ def do_refresh():
     return get_status(), get_download_panel()
 
 
-# ============== CSS ==============
+# CSS
 
 CUSTOM_CSS = """
 @keyframes geo-spin {
@@ -865,7 +862,7 @@ CUSTOM_CSS = """
 }
 """
 
-# ============== 头像 ==============
+# 头像
 
 USER_AVATAR_RAW = """<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>
 <circle cx='50' cy='50' r='50' fill='#4A90D9'/>
@@ -884,7 +881,7 @@ AGENT_AVATAR_PATH = os.path.join(os.path.dirname(__file__), "agent_avatar.svg")
 with open(USER_AVATAR_PATH, "w", encoding="utf-8") as f: f.write(USER_AVATAR_RAW)
 with open(AGENT_AVATAR_PATH, "w", encoding="utf-8") as f: f.write(AGENT_AVATAR_RAW)
 
-# ============== 界面构建 ==============
+# 界面构建
 
 with gr.Blocks(title="GeoNavigator 🌍") as demo:
     with gr.Sidebar(open=True, width=340):
@@ -1001,7 +998,7 @@ with gr.Blocks(title="GeoNavigator 🌍") as demo:
         proxy_apply_btn.click(fn=do_set_proxy, inputs=[proxy_url_input, proxy_enabled_cb], outputs=[status_md, proxy_msg])
         proxy_test_btn.click(fn=do_test_proxy, inputs=[], outputs=[proxy_msg])
 
-        # ★★★ 模块开关绑定 ★★★
+        # 模块开关绑定
         som_toggle.change(fn=do_toggle_som, inputs=[som_toggle], outputs=[status_md])
         sop_toggle.change(fn=do_toggle_sop, inputs=[sop_toggle], outputs=[status_md])
         auto_screenshot_toggle.change(fn=do_toggle_auto_screenshot, inputs=[auto_screenshot_toggle], outputs=[status_md])
@@ -1027,7 +1024,7 @@ with gr.Blocks(title="GeoNavigator 🌍") as demo:
         newtask_btn.click(fn=do_newtask, outputs=[status_md, download_md])
         refresh_btn.click(fn=do_refresh, outputs=[status_md, download_md])
 
-# ============== 启动 ==============
+# 启动
 
 if __name__ == "__main__":
     host = os.environ.get("GEOAGENT_UI_HOST", "127.0.0.1")

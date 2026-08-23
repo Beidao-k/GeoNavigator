@@ -68,7 +68,7 @@ def reasoning_request_kwargs(config) -> Dict[str, Any]:
     return {}
 
 
-# ============== .env 加载 ==============
+# .env 加载
 def _load_env_file():
     for candidate in [
         os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"),
@@ -94,7 +94,7 @@ except ImportError:
     _load_env_file()
 
 
-# ============== 模型注册表 (v4.4 — 视觉模型统一) ==============
+# 模型注册表
 
 @dataclass
 class ModelProvider:
@@ -132,7 +132,7 @@ class ModelProvider:
         return not any(w in key.lower() for w in placeholder_words)
 
 
-# ★★★ 模型注册表 — 全部使用纯语言模型
+# 模型注册表 — 全部使用纯语言模型
 MODEL_REGISTRY: Dict[str, ModelProvider] = {
     "deepseek": ModelProvider(
         name="DeepSeek-V3", provider_key="deepseek",
@@ -245,7 +245,7 @@ def parse_provider_choice(choice: str) -> str:
     return choice.strip().lower()
 
 
-# ============== 配置 ==============
+# 配置
 
 @dataclass
 class AgentConfig:
@@ -310,7 +310,7 @@ class AgentConfig:
         return max(20000, base - self.context_reserve_tokens - self.max_tokens)
 
 
-# ============== 系统提示词 (v8.0 — 文本SOP + 空间感知DOM) ==============
+# 系统提示词
 SYSTEM_PROMPT = """你是 GeoNavigator，一个专业的地理科学数据智能下载助手。当前时间: {current_time}
 当前使用模型: {model_name} ({model_id})
 
@@ -409,7 +409,7 @@ As an Earth science data download agent, you must validate downloaded files befo
 Now start work.
 """
 
-# ★ 空间感知DOM 字段详解文档 (仅在 som_enabled=True 时注入)
+# 空间感知DOM 字段详解文档 (仅在 som_enabled=True 时注入)
 SOM_FIELDS_DOCS = """### ★ 空间感知DOM 字段详解
 
 **基础身份字段**:
@@ -438,7 +438,7 @@ SOM_FIELDS_DOCS = """### ★ 空间感知DOM 字段详解
 - `visibility`: 元素相对视口的可见性 — visible/above_viewport/below_viewport/partial
 """
 
-# ★ 空间感知DOM 决策树扩展步骤 (仅在 som_enabled=True 时注入)
+# 空间感知DOM 决策树扩展步骤 (仅在 som_enabled=True 时注入)
 SOM_DECISION_TREE = """2. **表格锁行**: 用 `row_context` (哪一行的数据) + `column` (哪一列) 精确定位
 3. **确认区域**: 用 `context` 判断元素在弹窗/导航/表单中
 4. **消歧方位**: 用 `spatial_hint` 判断相对位置关系 ("位于[搜索框]的右侧")
@@ -446,9 +446,7 @@ SOM_DECISION_TREE = """2. **表格锁行**: 用 `row_context` (哪一行的数�
 
 
 class GeoNavigator:
-    """GeoNavigator — 地理科学数据智能下载助手 v8.0
-    ★ 文本SOP架构 + 纯语言模型 空间感知DOM
-    """
+    """地理科学数据下载智能体。"""
 
     def __init__(self, config: Optional[AgentConfig] = None):
         self.config = config or AgentConfig.from_env()
@@ -480,21 +478,21 @@ class GeoNavigator:
         self._step_budget_warning_sent = False
         self._context_before_trim: str = ""
 
-        # ★ 任务计时统计
+        # 任务计时统计
         self._task_start_time: Optional[datetime] = None
         self._first_download_time: Optional[datetime] = None
 
-        # ★ 上下文注入去重
+        # 上下文注入去重
         self._last_ctx_fingerprint: str = ""
 
-        # ★ 防止重复持久化
+        # 防止重复持久化
         self._sop_evolved_this_task: bool = False
 
-        # ★ 是否已执行过任务起始记忆检索
+        # 是否已执行过任务起始记忆检索
         self._memory_prefetch_done: bool = False
         self._browser_static_hint_injected: bool = False
 
-        # ★★★ 三路消融实验开关 ★★★
+        # 三路消融实验开关
         self.som_enabled: bool = True      # 空间感知DOM 增强字段
         self.memory_enabled: bool = True   # 凭证与SOP记忆
         self.sop_enabled: bool = True      # SOP 注入
@@ -598,20 +596,20 @@ class GeoNavigator:
         current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         provider = self.config.model_provider
 
-        # ★ 记忆段落 — 受 memory_enabled 控制
+        # 记忆段落 — 受 memory_enabled 控制
         memory_section = ""
         if self.memory_enabled:
             cred_summary = self.tool_executor.memory.get_all_credentials_summary()
             if cred_summary:
                 memory_section = f"\n## 📋 已存储的长期记忆\n{cred_summary}\n"
-            # ★ v8.0: 文本 SOP 摘要
+            # 文本 SOP 摘要
             sop_summary = self.tool_executor.memory.get_sop_summary()
             if sop_summary:
                 memory_section += f"\n## 🤖 已存储的文本 SOP 操作指南\n{sop_summary}\n"
         else:
             memory_section = "\n## ⚠️ 凭证与SOP记忆已关闭 (消融实验模式)\n"
 
-        # ★ 消融状态段落
+        # 消融状态段落
         ablation_parts = []
         if not self.som_enabled:
             ablation_parts.append("空间感知DOM空间字段=OFF (不生成position/context/has_bg等字段)")
@@ -642,17 +640,17 @@ class GeoNavigator:
         else:
             self.messages.insert(0, {"role": "system", "content": system_content})
 
-    # ==================== ★★★ 消融开关同步 ★★★ ====================
+    # 消融开关同步
 
     def _sync_ablation_to_executor(self):
-        """★ 将 Agent 级消融开关同步到 ToolExecutor 和 BrowserManager"""
+        """将消融开关同步到工具执行层和浏览器层。"""
         self.tool_executor.memory_enabled = self.memory_enabled
         self.tool_executor.sop_enabled = self.sop_enabled
         self.tool_executor.browser.som_enabled = self.som_enabled
         self.tool_executor.browser_router.auto_screenshot_enabled = self.auto_screenshot_enabled
         self.tool_executor.set_container_enabled(self.container_enabled)
 
-    # ==================== ★★★ 任务起始记忆预取 (v4.4 新增) ★★★ ====================
+    # 任务起始记忆预取
 
     def set_container_enabled(self, enabled: bool) -> Dict[str, Any]:
         """Enable or disable isolated custom-script validation at runtime."""
@@ -663,7 +661,7 @@ class GeoNavigator:
         return result
 
     async def _prefetch_memory_for_task(self, user_message: str):
-        """★ v8.0: 任务开始前主动检索凭证和文本SOP"""
+        """任务开始前预取匹配的凭证和操作经验。"""
         if not self.memory_enabled:
             return
         if self._memory_prefetch_done:
@@ -734,7 +732,7 @@ class GeoNavigator:
         except Exception as e:
             print(f"⚠️ [SOP反馈] 失败记录写入异常: {e}")
 
-    # ==================== ★★★ 任务结束处理 (v8.0: 触发文本SOP提炼) ★★★ ====================
+    # 任务结束处理
 
     async def _on_task_complete(self):
         """任务结束时触发文本 SOP 提炼引擎"""
@@ -743,7 +741,7 @@ class GeoNavigator:
         if self._sop_evolved_this_task:
             return
 
-        # ★★★ v8.0: 触发文本 SOP 提炼引擎 ★★★
+        # 触发文本 SOP 提炼引擎
         try:
             await self._auto_evolve_sop()
         except Exception as e:
@@ -752,7 +750,7 @@ class GeoNavigator:
         self._sop_evolved_this_task = True
         self._refresh_system_prompt()
 
-    # ==================== ★★★ v8.0 Innovation: 文本 SOP 提炼引擎 ★★★ ====================
+    # 文本 SOP 提炼
 
     async def _auto_evolve_sop(self):
         """
@@ -831,7 +829,7 @@ class GeoNavigator:
         print(f"   目标URL: {target_url}")
         print(f"   操作记录: {len(trace)} 条 (导航{len(navigates)} + 操作{len(actions)} + 下载{len(downloads)})")
 
-        # ★ BUG FIX (v8.1): 将 trace 截取上限从 30 提升到 80，
+        # 将 trace 截取上限从 30 提升到 80，
         # 避免任务步骤较多时后半段（搜索/下载）被截断，导致只提炼到登录片段。
         trace_text = json.dumps(trace[:80], ensure_ascii=False, indent=2)
 
@@ -968,9 +966,9 @@ guide_text 要求:
         self._first_download_time = None
         self._last_ctx_fingerprint = ""
         self._sop_evolved_this_task = False
-        self._memory_prefetch_done = False  # ★ 重置预取标记
+        self._memory_prefetch_done = False
         self._browser_static_hint_injected = False
-        # ★ v8.0: 重置 SOP 状态追踪
+        # 重置 SOP 状态追踪
         router = self.tool_executor.browser_router
         router._sop_matched = False
         router._sop_target_url = ""
@@ -992,7 +990,7 @@ guide_text 要求:
         self._step_budget_warning_sent = False
         self.tool_executor.browser._page_state_signatures.clear()
         self._sop_evolved_this_task = False
-        self._memory_prefetch_done = False  # ★ 新任务重置预取
+        self._memory_prefetch_done = False
         self._browser_static_hint_injected = False
         router = self.tool_executor.browser_router
         router._last_context_injection_key = ""
@@ -1017,7 +1015,7 @@ guide_text 要求:
         await self._on_task_complete()
         await self.tool_executor.close()
 
-    # ==================== Token 管理 ====================
+    # Token 管理
 
     def _estimate_message_tokens(self, msg: Dict[str, Any]) -> int:
         total = 4
@@ -1107,10 +1105,9 @@ guide_text 要求:
             if "elements" in d and isinstance(d["elements"], dict):
                 elements = d["elements"]
 
-                # ★ 改进：高优先级交互元素智能提取
+                # 优先保留与任务执行相关的交互元素
                 high_priority = {}
                 normal_priority = {}
-                # 你可以根据 GeoAgent 的需求随时扩充这里的关键字
                 keywords = ["下载", "download", "登录", "login", "确定", "提交", "submit", "搜索", "search", "下一页",
                             "next"]
 
@@ -1118,13 +1115,11 @@ guide_text 要求:
                     name_str = str(info.get("name", "")).lower()
                     role_str = str(info.get("role", "")).lower()
 
-                    # 如果元素名称中包含关键字，或者是重要输入框，判定为高优
                     if any(kw in name_str for kw in keywords) or role_str in ["textbox", "searchbox"]:
                         high_priority[ref] = info
                     else:
                         normal_priority[ref] = info
 
-                # 合并元素：优先放高优先级，再放普通的，总数限制放宽到 150
                 MAX_ELEMENTS = 150
                 sorted_elements = list(high_priority.items()) + list(normal_priority.items())
 
@@ -1140,7 +1135,7 @@ guide_text 要求:
                         slim["input_type"] = info["input_type"]
                     if info.get("disabled"):
                         slim["disabled"] = True
-                    # ★★★ 空间感知DOM增强字段 — 全部受 som_enabled 控制 ★★★
+                    # 空间感知DOM增强字段 — 全部受 som_enabled 控制
                     if self.som_enabled:
                         if info.get("row_context"):
                             slim["row_context"] = info["row_context"][:120]
@@ -1355,7 +1350,7 @@ guide_text 要求:
         parts.append("请继续完成任务，不要重复已完成的步骤。")
         return "\n".join(parts)
 
-    # ==================== 任务统计 ====================
+    # 任务统计
 
     def _print_task_stats(self):
         if not self._task_start_time:
@@ -1389,7 +1384,7 @@ guide_text 要求:
         if ablation:
             print(f"  🧪 消融: {', '.join(ablation)}")
 
-    # ==================== 执行监测与恢复 ====================
+    # 执行监测与恢复
 
     @staticmethod
     def _domain_from_url(url: str) -> str:
@@ -1602,7 +1597,7 @@ guide_text 要求:
         self.stats["recovery_events"] = self.stats.get("recovery_events", 0) + 1
         return json.dumps(data, ensure_ascii=False, indent=2)
 
-    # ==================== 防空转 ====================
+    # 防空转
 
     def _make_tool_signature(self, tool_name: str, args: Dict[str, Any]) -> str:
         key_args = {}
@@ -1795,7 +1790,7 @@ guide_text 要求:
 
     def _extract_vision_payload(self, result: str, tool_name: str,
                                 arguments: Dict = None) -> Optional[Dict[str, str]]:
-        """★ v5.1: 纯文本模式 — 提取 SOP/凭证/布局信息，通过文本注入，不再使用截图"""
+        """提取操作经验、凭证和布局信息并注入文本上下文。"""
         arguments = arguments or {}
 
         sop_guide = ""
@@ -1804,7 +1799,7 @@ guide_text 要求:
         credentials_hint = ""
         data = {}
 
-        # ★ 提取最初的用户指令（主线任务）
+        # 提取最初的用户指令（主线任务）
         main_task = ""
         for msg in self.messages:
             if msg.get("role") == "user" and isinstance(msg.get("content"), str):
@@ -1820,13 +1815,13 @@ guide_text 要求:
         except Exception:
             pass
 
-        # ★★★ v5.1: 所有模型统一走纯文本注入路径 ★★★
+        # 所有模型统一走纯文本注入路径
         text_parts = []
         if main_task:
             short_task = main_task[:200] + "..." if len(main_task) > 200 else main_task
             text_parts.append(f"🎯 主线任务提醒：【{short_task}】")
 
-        # ★ 空间感知DOM: 注入页面布局摘要 (仅当 som_enabled 时)
+        # 空间感知DOM: 注入页面布局摘要 (仅当 som_enabled 时)
         layout_summary = data.get("layout_summary", "") if isinstance(data, dict) else ""
         if layout_summary and self.som_enabled:
             text_parts.append(f"📐 页面布局概览: {layout_summary}")
@@ -1846,18 +1841,18 @@ guide_text 要求:
         if text_parts:
             self._pending_text_injection = "\n\n".join(text_parts)
 
-        # ★ 纯语言模型模式: 永远不返回视觉 payload
+        # 纯语言模型模式: 永远不返回视觉 payload
         return None
 
-    # ==================== 核心对话 ====================
+    # 对话
 
     async def chat(self, user_message: str, on_token=None,
                    on_tool_start=None, on_tool_end=None) -> str:
-        # ★ 同步消融开关
+        # 同步消融开关
         self._sync_ablation_to_executor()
         self._refresh_system_prompt()
 
-        # ★ 初始化待注入文本
+        # 初始化待注入文本
         self._pending_text_injection = ""
 
         if not self._task_start_time:
@@ -1865,7 +1860,7 @@ guide_text 要求:
         if not self._current_user_task:
             self._current_user_task = user_message[:200]
 
-        # ★★★ v4.4 关键新增: 任务起始记忆预取 ★★★
+        # 任务起始记忆预取
         await self._prefetch_memory_for_task(user_message)
 
         # 上下文注入
@@ -1989,8 +1984,8 @@ guide_text 要求:
                 await self._on_task_complete()
                 break
 
-            vision_payload = None  # ★ v5.1: 保留变量兼容性，始终为 None
-            self._pending_text_injection = ""  # ★ 重置
+            vision_payload = None
+            self._pending_text_injection = ""
 
             for tc in collected_tool_calls:
                 tn = tc["function"]["name"]
@@ -2058,7 +2053,7 @@ guide_text 要求:
                 if tn == "browser":
                     self._drop_historical_dom_results()
 
-                # ★ v5.1: 调用以触发文本注入 (_pending_text_injection)，返回值始终为 None
+                # 调用以触发文本注入 (_pending_text_injection)，返回值始终为 None
                 self._extract_vision_payload(res, tn, ta)
 
             loop_warning = self._detect_loop(collected_tool_calls)
@@ -2084,7 +2079,7 @@ guide_text 要求:
                     self._mark_matched_sop_failed("task stopped after repeated no-progress warnings")
                     break
 
-            # ★★★ v5.1: 统一文本注入 (纯语言模型模式，不再发送图片) ★★★
+            # 统一文本注入 (纯语言模型模式，不再发送图片)
             if collected_tool_calls:
                 tool_names = [
                     tc.get("function", {}).get("name", "")

@@ -1,287 +1,255 @@
 # GeoNavigator
 
-**GeoNavigator** 是一个面向地理科学数据获取场景的智能下载助手，以大语言模型为核心驱动，通过浏览器自动化、FTP 协议、HTTP 直链等多种方式，完成从数据发现、登录认证、交互操作到文件下载与完整性验证的全流程自动化任务。
+GeoNavigator 是一个面向地球系统科学数据获取任务的浏览器智能体。用户以自然语言描述数据集、时间、空间范围和文件要求，系统调用语言模型规划操作，并通过浏览器、HTTP 或 FTP 完成检索、下载和本地文件检查。
 
----
+本项目主要用于跨平台、低频或交互步骤较多的数据获取任务。对于已经提供稳定 API 或 SDK 的重复下载和大批量任务，优先使用平台的程序化接口通常更合适。
 
-## 核心特性
+## 功能范围
 
-**空间感知 DOM 观测**：系统不依赖截图，而是通过多遍 DOM 扫描，为每个可交互元素附加包围盒坐标、视口可见性、祖先语义上下文、拓扑空间提示等结构化字段，使纯文本语言模型具备精准的页面空间感知能力。
-
-**多模型统一接入**：通过 OpenAI 兼容接口接入 DeepSeek、GLM-4、通义千问、豆包等国内主流模型，支持运行时热切换，无需重启。
-
-**文本 SOP 自学习**：智能体在每次任务成功完成后，自动将操作轨迹提炼为自然语言操作指南，并按域名持久化存储，下次访问同一网站时自动注入作为参考，持续积累操作经验。
-
-**凭证与记忆管理**：长期记忆系统以 JSON 文件持久化存储登录凭证与操作指南，任务开始时自动检索并注入，无需用户重复输入账号密码。
-
-**弹窗感知双层配额**：DOM 扫描采用弹窗层（最多 50 个元素）与页面主体层（最多 250 个元素）分层配额机制，确保下载面板、对话框等浮层内的关键元素不会被页面主体元素挤出。
-
-**验证码自动处理**：支持滑块拼图验证码的自动识别与拖拽操作，以及通过输入框反向探测的图形验证码定位。
-
-**数据完整性验证**：下载完成后自动生成 `verify_data.py` 脚本，对 HDF、HDF5、NetCDF 等地球科学格式文件进行读取验证，确认时空属性符合预期后方输出任务成功结论。
-
----
+- 使用 Playwright 操作公开数据门户，支持导航、表单填写、标签页切换和下载事件捕获。
+- 将当前页面的可交互元素转换为空间感知 DOM，供纯文本语言模型判断页面状态。
+- 支持 HTTP、FTP 和浏览器触发的文件下载，并按任务隔离下载目录。
+- 提供常见地球科学文件格式的基础检查，包括 HDF4、HDF5、NetCDF、GeoTIFF、GRIB、GeoJSON、GeoPackage、CSV 和 ZIP/Shapefile。
+- 按站点加载人工编写的经验文件，并保存成功轨迹提炼出的可复用经验。
+- 支持多个 OpenAI 兼容模型接口，运行期间可在前端切换模型。
+- 提供请求限速、域名限制、敏感信息日志脱敏和可选的容器脚本验证。
 
 ## 项目结构
 
-```
+```text
 .
-├── agent.py            # 智能体核心：模型注册表、对话主循环、SOP 提炼引擎
-├── browser_manager.py  # 浏览器管理：空间感知 DOM 扫描、截图、验证码处理
-├── browser_router.py   # 工具路由：将 browser tool action 分发到 BrowserManager
-├── tool_executor.py    # 工具执行层：HTTP/FTP 下载、文件操作、代码执行
-├── tool_schemas.py     # 工具 JSON Schema 定义（OpenAI Function Calling 格式）
-├── action_runner.py    # 技能序列执行器：顺序执行 Playwright 操作步骤
-├── memory.py           # 记忆管理：长期持久化存储与短期会话缓存
-├── task_manager.py     # 任务目录管理：按时间戳创建隔离目录、记录下载元数据
-├── downloads/          # 默认下载目录（自动创建）
-├── workspace/          # 工作区目录，用于临时脚本与中间文件（自动创建）
-└── geonavigator_memory.json  # 长期记忆文件（自动创建）
+|-- agent.py                    # 模型配置、任务循环和上下文管理
+|-- browser_manager.py          # 浏览器会话和空间感知 DOM 提取
+|-- browser_router.py           # 浏览器动作分发
+|-- tool_executor.py            # 下载、文件、记忆和验证工具
+|-- tool_schemas.py             # 模型可调用的工具定义
+|-- action_runner.py            # Playwright 动作序列执行
+|-- memory.py                   # 长期记忆和会话状态
+|-- task_manager.py             # 任务目录与下载记录
+|-- sandbox_runtime.py          # Docker/Podman 容器执行边界
+|-- web_ui.py                   # Gradio 界面
+|-- sops/                       # 平台经验文件
+|-- sandbox/                    # 容器镜像和运行说明
+|-- downloads/                  # 下载目录，运行时创建
+|-- workspace/                  # 临时工作目录，运行时创建
+|-- geoagent_memory.example.json
+|-- .env.example
+`-- requirements.txt
 ```
-
----
 
 ## 安装
 
-**环境要求**：Python 3.10 及以上，Node.js（Playwright 依赖）。
+环境要求：Python 3.9 或更高版本。容器脚本验证为可选功能，仅在启用时需要 Docker 或 Podman。
 
 ```bash
-# 克隆仓库
-git clone <repo_url>
-cd geonavigator
+git clone https://github.com/Beidao-k/GeoNavigator.git
+cd GeoNavigator
 
-# 安装 Python 依赖
-pip install openai playwright aiohttp aiofiles beautifulsoup4 python-dotenv h5py netCDF4
+python -m venv .venv
+# Windows
+.venv\Scripts\activate
+# Linux/macOS
+# source .venv/bin/activate
 
-# 安装 Playwright 浏览器内核
+pip install -r requirements.txt
 playwright install chromium
 ```
 
----
-
 ## 配置
 
-在项目根目录创建 `.env` 文件，填入所需模型的 API Key（至少配置一个）：
+复制示例配置并填写至少一个模型服务的 API Key：
 
-```dotenv
-# ── 模型 API Key（至少配置一个） ──────────────────────────────────────
-DEEPSEEK_API_KEY=your_deepseek_api_key
-GLM_API_KEY=your_glm_api_key
-QWEN_API_KEY=your_qwen_api_key
-DOUBAO_API_KEY=your_doubao_api_key
+```bash
+# Windows PowerShell
+Copy-Item .env.example .env
 
-# ── 默认使用的模型提供商（可选，默认 glm） ─────────────────────────────
-# 可选值: deepseek | glm | qwen3-max | qwen3.5-plus | doubao
-GEOAGENT_DEFAULT_PROVIDER=glm
-
-# ── 代理设置（可选，访问国际数据源时建议开启） ───────────────────────────
-GEOAGENT_PROXY_ENABLED=false
-GEOAGENT_PROXY_URL=http://127.0.0.1:7897
-
-# ── 目录配置（可选，以下为默认值） ─────────────────────────────────────
-GEOAGENT_DOWNLOAD_DIR=./downloads
-GEOAGENT_WORKSPACE_DIR=./workspace
-GEOAGENT_MEMORY_FILE=./geonavigator_memory.json
-
-# ── 上下文与推理参数（可选） ────────────────────────────────────────────
-GEOAGENT_MAX_TOOL_ROUNDS=40
-GEOAGENT_MAX_TOKENS=4096
-GEOAGENT_TEMPERATURE=0.7
-GEOAGENT_MAX_CONTEXT_TOKENS=0      # 0 表示使用模型默认上下文长度
-GEOAGENT_CONTEXT_RESERVE=8000      # 为系统提示词预留的 token 数
+# Linux/macOS
+# cp .env.example .env
 ```
 
-### 支持的模型
+常用配置如下：
 
-| 键值 | 模型 | 提供商 | 上下文长度 |
-|------|------|--------|-----------|
-| `deepseek` | DeepSeek-V3 | DeepSeek | 128K |
-| `glm` | GLM-4-Plus | 智谱清言 | 128K |
-| `qwen3-max` | Qwen3-Max | 阿里云百炼 | 128K |
-| `qwen3.5-plus` | Qwen3.5-Plus | 阿里云百炼 | 256K |
-| `doubao` | Doubao-Pro | 字节跳动火山引擎 | 32K |
+```dotenv
+DEEPSEEK_API_KEY=
+DEEPSEEK_BASE_URL=https://api.deepseek.com
+DEEPSEEK_MODEL=deepseek-chat
 
----
+OPENAI_API_KEY=
+OPENAI_BASE_URL=https://api.openai.com/v1
+OPENAI_MODEL=gpt-4o-mini
 
-## 快速上手
+GLM_API_KEY=
+QWEN_API_KEY=
+DOUBAO_API_KEY=
+
+AI302_API_KEY=
+AI302_BASE_URL=https://api.302ai.cn/v1
+
+GEOAGENT_DEFAULT_PROVIDER=deepseek
+GEOAGENT_MAX_TOOL_ROUNDS=60
+GEOAGENT_DOWNLOAD_DIR=downloads
+GEOAGENT_WORKSPACE_DIR=workspace
+GEOAGENT_MEMORY_FILE=geoagent_memory.json
+
+GEOAGENT_PROXY_ENABLED=false
+GEOAGENT_PROXY_URL=http://127.0.0.1:7897
+```
+
+完整配置见 [`.env.example`](.env.example)。`.env` 和实际记忆文件可能包含密钥或登录凭证，不应提交到版本库。
+
+图形验证码识别使用 YesCaptcha 时，还需设置 `YESCAPTCHA_CLIENT_KEY`。未配置该密钥或目标平台不允许自动处理时，应由用户完成人工验证。
+
+### 模型配置键
+
+| `GEOAGENT_DEFAULT_PROVIDER` | 默认模型 | 主要配置变量 |
+|---|---|---|
+| `deepseek` | DeepSeek-V3 | `DEEPSEEK_API_KEY`、`DEEPSEEK_MODEL` |
+| `gpt-4o-mini` | GPT-4o mini | `OPENAI_API_KEY`、`OPENAI_MODEL` |
+| `glm` | GLM-4-Plus | `GLM_API_KEY`、`GLM_MODEL` |
+| `qwen3-max` | Qwen3-Max | `QWEN_API_KEY`、`QWEN_MODEL` |
+| `qwen3.5-plus` | Qwen3.5-Plus | `QWEN_API_KEY`、`QWEN35_MODEL` |
+| `doubao` | Doubao-Pro | `DOUBAO_API_KEY`、`DOUBAO_MODEL` |
+| `mistral-large-302` | Mistral Large | `AI302_API_KEY`、`AI302_MISTRAL_MODEL` |
+| `claude-sonnet-5` | Claude Sonnet | `AI302_API_KEY`、`AI302_CLAUDE_SONNET_MODEL` |
+| `claude-opus-4.8` | Claude Opus | `AI302_API_KEY`、`AI302_CLAUDE_OPUS_MODEL` |
+| `claude-haiku-4.5` | Claude Haiku | `AI302_API_KEY`、`AI302_CLAUDE_HAIKU_MODEL` |
+
+模型名称和可用性由对应服务商决定。如服务商调整模型 ID，应在 `.env` 中覆盖默认值。
+
+## 启动界面
+
+```bash
+python web_ui.py
+```
+
+默认地址为 `http://127.0.0.1:7860`。可通过 `GEOAGENT_UI_HOST` 和 `GEOAGENT_UI_PORT` 修改监听地址和端口。
+
+## 使用说明
+
+### 1. 选择模型
+
+启动界面后，从左侧模型列表选择已配置的模型。模型切换只影响后续请求，不会清除当前任务目录和长期记忆。不同模型对工具调用格式、长上下文和页面状态跟踪的处理存在差异，使用新模型时建议先完成一个小规模任务。
+
+### 2. 编写任务描述
+
+任务中应尽量给出以下信息：
+
+- 数据平台或数据集名称；
+- 产品名称、缩写或版本；
+- 时间范围和空间范围；
+- 文件格式、分辨率或变量要求；
+- 需要下载的文件数量；
+- 是否允许登录、验证码处理或跳转到关联域名。
+
+示例：
+
+```text
+从 NASA Earthdata Search 下载 MOD09GA 产品中覆盖中国区域、日期为
+2023-01-15 的第一个 HDF 文件。下载后检查文件格式和时间信息。
+```
+
+任务描述应直接说明目标，不需要预先编写浏览器操作步骤。若同名产品较多，提供产品短名、版本和时间条件可以减少误选。
+
+### 3. 观察执行过程
+
+语言模型每轮只接收当前任务信息、最新页面观测和必要的经验内容，并据此选择工具。界面会显示浏览器动作、下载状态和验证结果。遇到以下情况时应由用户确认或接管：
+
+- 平台条款不允许自动访问；
+- 登录、授权或验证码需要人工处理；
+- 页面跳转到未预期的站点；
+- 下载文件、数据版本或空间范围与任务要求不一致；
+- 模型重复操作或接近最大工具调用轮数。
+
+### 4. 查看结果
+
+每个任务在 `downloads/` 下使用独立目录。最终结果应至少核对文件名、文件大小、可读性和关键元数据。内置验证用于发现空文件、网页错误响应、压缩包损坏和常见格式读取异常，但不能替代领域质量控制。
+
+### 5. 在代码中调用
 
 ```python
 import asyncio
-from agent import GeoNavigator, AgentConfig
+
+from agent import AgentConfig, GeoNavigator
+
 
 async def main():
-    config = AgentConfig.from_env()
-    agent = GeoNavigator(config)
+    agent = GeoNavigator(AgentConfig.from_env())
+    try:
+        result = await agent.chat(
+            "从 WorldClim 下载 2.5 arc-minute 分辨率的月平均降水数据。"
+        )
+        print(result)
+    finally:
+        await agent.close()
 
-    # 流式对话
-    response = await agent.chat(
-        "请帮我从 NASA Earthdata 下载 2023 年 1 月的 MODIS Terra 地表反射率数据（MOD09GA），"
-        "空间范围限定在中国大陆区域。",
-        on_token=lambda t: print(t, end="", flush=True)
-    )
-
-    await agent.close()
 
 asyncio.run(main())
 ```
 
-**同步接口**（适合脚本或 REPL 使用）：
+同步调用可使用 `SyncGeoNavigator`：
 
 ```python
 from agent import SyncGeoNavigator
 
 agent = SyncGeoNavigator()
-response = agent.chat("帮我下载 SRTM 30m 全球高程数据的北京区块。")
-agent.close()
+try:
+    print(agent.chat("从 GADM 下载韩国的一级行政区边界数据。"))
+finally:
+    agent.close()
 ```
 
-### 多轮对话与任务管理
+## 页面观测与工具
+
+`browser(action="snapshot")` 将当前页面转换为带引用编号的文本元素。元素信息包括角色、文本、可见状态、位置、祖先上下文，以及表格中的行列语义。模型通过引用编号执行点击、填写、选择和键盘操作。页面发生导航或结构变化后，旧引用可能失效，需要重新获取快照。
+
+主要工具分为以下几类：
+
+| 类别 | 工具 | 用途 |
+|---|---|---|
+| 浏览器 | `browser` | 导航、快照、元素操作、标签页和下载事件 |
+| 网络 | `web_search`、`web_fetch` | 查找数据入口或读取页面文本 |
+| 下载 | `download`、`ftp_download`、`ftp_download_dir` | HTTP 和 FTP 文件传输 |
+| 文件 | `read_file`、`write_file`、`list_dir` | 任务目录内的文件操作 |
+| 验证 | `validate_data_file`、`exec` | 内置格式检查和可选容器脚本验证 |
+| 记忆 | `memory_store`、`memory_recall`、`memory_delete` | 凭证和操作经验管理 |
+| 任务 | `task_summary`、`get_datetime` | 下载清单和时间信息 |
+| 验证码 | `captcha_detect`、`captcha_solve` | 检测验证码并在允许时处理 |
+
+## 经验与长期记忆
+
+人工经验保存在 `sops/` 目录，以站点域名匹配。仓库包含实验平台的示例经验文件。成功任务的交互轨迹可提炼为较短的操作经验，并保存到 `geoagent_memory.json`。再次访问匹配站点时，系统只注入相关经验；同一站点的重复页面观测不会反复注入完整内容。
+
+尽管代码目录仍使用 `sops` 命名，项目文档统一称其为“经验”。人工经验适合记录登录、检索入口和特殊交互约束；轨迹提炼经验用于保存常规任务中的可复用步骤。
+
+长期记忆是本地文件，不是加密凭证库。使用凭证功能时应限制文件访问权限，并优先使用权限较小的测试账号。可从 `geoagent_memory.example.json` 创建空记忆文件。
+
+## 实验开关
+
+论文中的消融设置可通过以下属性控制：
 
 ```python
-async def main():
-    agent = GeoNavigator()
-
-    # 开始一个具名任务（会在 downloads/ 下创建独立子目录）
-    agent.start_new_task("MODIS_LST_202301")
-
-    # 第一轮：提供凭证
-    await agent.chat("我的 Earthdata 账号是 user@example.com，密码是 MyPassword123")
-
-    # 第二轮：发布下载指令
-    await agent.chat("现在请下载 MOD11A1 2023-01-15 的 h27v05 瓦片")
-
-    # 切换模型
-    agent.switch_model("deepseek")
-
-    await agent.close()
+agent.som_enabled = False       # 不向模型提供空间感知字段
+agent.memory_enabled = False    # 关闭长期记忆工具
+agent.sop_enabled = False       # 不注入人工或提炼经验
 ```
 
----
+这些开关用于实验对照，不建议在普通任务中随意更改。
 
-## 可用工具
+## 验证与执行边界
 
-智能体可调用以下工具完成任务：
+内置文件验证默认可用，不执行任意宿主机命令。自定义脚本验证默认关闭，可在界面的“模块设置”中启用。启用后需要 Docker 或 Podman，`exec` 仅在临时容器中运行，不回退到宿主机 Shell。容器默认断网，并限制挂载目录、用户权限、CPU、内存、进程数和执行时间。配置方法见 [`sandbox/README.md`](sandbox/README.md)。
 
-| 工具 | 功能 |
-|------|------|
-| `browser` | 统一浏览器控制：导航、空间感知 DOM 快照、元素交互、滑块验证码、文件上传、PDF 导出、标签页管理等 |
-| `web_search` | 搜索引擎检索，发现数据集主页与下载入口 |
-| `web_fetch` | 直接获取指定 URL 的页面文本或 HTML 内容 |
-| `download` | HTTP/HTTPS 文件直链下载，支持断点续传和进度追踪 |
-| `ftp_download` | 单文件 FTP 下载（后台异步执行） |
-| `ftp_download_dir` | FTP 目录递归批量下载，支持文件名通配符过滤 |
-| `ftp_list` | 列出 FTP 服务器目录结构 |
-| `exec` | 在宿主机执行 Shell 命令或 Python 脚本（含 h5py/netCDF4 数据验证） |
-| `read_file` | 读取本地文件内容 |
-| `write_file` | 写入或追加文件（用于生成验证脚本等） |
-| `list_dir` | 列出本地目录，确认下载结果 |
-| `geo_catalog` | 内置地理数据目录检索（高程、矢量、卫星、气候、海洋等类别） |
-| `memory_store` | 持久化存储凭证或操作指南 |
-| `memory_recall` | 检索已存储的凭证或历史 SOP |
-| `memory_delete` | 删除指定记忆条目 |
-| `task_summary` | 生成当前任务的下载清单摘要（含文件大小、来源、耗时） |
-| `get_datetime` | 获取当前日期时间 |
-| `captcha_detect` | 检测页面中是否存在验证码 |
-| `captcha_solve` | 自动求解滑块拼图验证码 |
+## 负责任使用
 
-### `browser` 工具核心动作
+- 仅访问用户有权使用的数据和账号，并遵守目标平台的服务条款、下载限制和数据许可。
+- 不应将本项目用于高频抓取或规避平台访问控制。批量任务优先使用官方 API、SDK 或平台提供的批处理方式。
+- 验证码处理受 `GEOAGENT_CAPTCHA_SOLVE_ENABLED` 和 `GEOAGENT_RESPONSIBLE_USE_ACK` 控制，仅应在平台允许且用户已获授权时启用。
+- 可通过 `GEOAGENT_ALLOWED_DOMAINS` 和 `GEOAGENT_BLOCKED_DOMAINS` 限制可访问域名。
+- 自动化结果可能受页面改版、异步加载、网络状态和模型行为影响。重要数据应在进入分析或建模流程前进行人工复核。
 
-```python
-# 导航
-browser(action="navigate", url="https://earthdata.nasa.gov")
+## AI 辅助开发说明
 
-# 获取空间感知 DOM 快照
-browser(action="snapshot")
-
-# 聚焦扫描弹窗内元素（避免配额被主体元素占满）
-browser(action="snapshot", focus_selector='[role="dialog"]')
-
-# 点击元素（ref 来自快照结果）
-browser(action="act", ref="e5", action_type="click")
-
-# 在输入框中填写文本
-browser(action="act", ref="e3", action_type="fill", text="关键词")
-
-# 按下回车触发搜索
-browser(action="act", ref="e3", action_type="press", key="Enter")
-
-# 点击并捕获原生文件下载
-browser(action="click_download", ref="e12")
-
-# 自动处理滑块验证码
-browser(action="slide_captcha", slider_ref="e8")
-
-# 滚动页面
-browser(action="scroll", direction="down", amount=500)
-```
-
----
-
-## 空间感知 DOM 字段说明
-
-每次 `snapshot` 返回的 `elements` 字典中，每个元素包含以下字段：
-
-| 字段 | 说明 | 示例 |
-|------|------|------|
-| `ref` | 元素引用编号（每次快照后失效） | `"e1"` |
-| `role` | 元素类型 | `"button"` / `"input_text"` / `"link"` |
-| `name` | 元素文字或推断语义 | `"[下载] ← MOD09GA.h27v05.hdf"` |
-| `position` | 包围盒坐标 `(x,y) 宽x高` | `"(120,340) 96x32"` |
-| `visibility` | 视口可见状态 | `"visible"` / `"below_viewport"` |
-| `context` | 祖先语义路径 | `"dialog>form"` / `"nav>header"` |
-| `spatial_hint` | 相对地标的方向描述 | `"位于[搜索框]的右侧"` |
-| `row_context` | 同行其他单元格文本（表格内） | `"MOD09GA \| 2023-01-15 \| 500m"` |
-| `column` | 所在列的表头文本（表格内） | `"下载"` |
-| `has_bg` | 是否有醒目背景色（CTA 按钮） | `true` |
-| `bold` | 是否加粗 | `true` |
-| `href` | 链接地址（链接类型） | `"https://..."` |
-
----
-
-## 记忆与 SOP 系统
-
-**凭证存储**（智能体自动执行，也可手动触发）：
-
-```
-请帮我记住 Earthdata 的账号：用户名 user@example.com，密码 MyPassword123
-```
-
-智能体会将凭证以 `key="earthdata.nasa.gov_credential"` 存入长期记忆，下次访问 NASA 相关网站时自动调取。
-
-**SOP 自动提炼**：任务成功完成后，系统自动将本次操作轨迹提炼为自然语言操作指南，存入 `geoagent_memory.json`，并在下次访问同一域名时注入提示词。仓库提供空模板 `geoagent_memory.example.json`；实际记忆文件可能包含凭证，因此不会提交到 Git。
-
-人工专家 SOP 采用 `sops/{域名}.md` 文件，优先级高于自动提炼的历史经验指南。仓库已提供 NASA Earthdata Search、TPDC、GsCloud、ScienceDB、GADM、WorldClim 和 Natural Earth 七个实验平台的专家经验文件。
-
----
-
-## 消融实验支持
-
-系统提供三个独立开关，用于控制变量实验：
-
-```python
-agent = GeoNavigator()
-
-agent.som_enabled = False      # 关闭空间感知 DOM（不生成 position/context/spatial_hint 等字段）
-agent.memory_enabled = False   # 关闭凭证与 SOP 记忆（memory_store/recall 不可用）
-agent.sop_enabled = False      # 关闭 SOP 注入（不加载人工专家规范和历史经验指南）
-```
-
----
-
-## 运行时安全边界
-
-`exec` 工具默认关闭。启用后，Python 数据验证命令仅在一次性 Docker/Podman 容器中运行，不会回退到宿主机 Shell。容器默认断网、使用非 root 用户和只读根文件系统，仅挂载当前任务目录，并限制 CPU、内存、进程数和执行时间。构建镜像与配置方法见 [sandbox/README.md](sandbox/README.md)。
-
----
-
-## 注意事项
-
-- `ref` 编号（如 `e1`、`e2`）在每次 `click`、`navigate`、`scroll` 操作后自动失效，必须重新调用 `snapshot` 获取新的编号。`fill`、`type`、`press`、`hover` 操作不会使 ref 失效。
-- 搜索框填写内容后，必须使用 `press Enter` 触发搜索，不得点击搜索框旁边的图标或按钮（这些在部分网站上实为外部链接）。
-- 下载大文件时，FTP 下载在后台异步执行，可通过 `task_summary` 查看进度。
-- 访问 NASA Earthdata、ESA Copernicus 等国际数据源时，建议在 `.env` 中配置代理。
-
----
+项目开发过程中使用 DeepSeek-V3 提供了有限的辅助，主要包括部分辅助脚本和测试样例的初稿、错误提示与日志文本的整理，以及根据运行日志协助定位语法错误、接口适配和异常处理问题。相关内容均经过人工检查和修改。系统架构、核心方法、实验设计、结果分析及最终代码由作者完成并负责，DeepSeek-V3 未用于生成或修改实验数据。
 
 ## 许可证
 

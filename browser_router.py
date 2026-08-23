@@ -7,9 +7,7 @@ from browser_manager import BrowserManager
 
 
 class BrowserToolRouter:
-    """将统一 browser tool 的 action 路由到 BrowserManager
-    ★ v8.0: 文本 SOP 注入 + UI 动作流记录 (供文本SOP提炼引擎)
-    """
+    """将 browser 工具操作路由到 BrowserManager。"""
 
     def __init__(self, browser: BrowserManager, memory_manager=None,
                  get_task_dir=None, record_file=None, short_memory=None,
@@ -21,14 +19,14 @@ class BrowserToolRouter:
         self._record_file = record_file
         self.short_memory = short_memory
 
-        # ★ v4.4: SOP 目录基于脚本文件位置，而非 cwd
+        # SOP 目录基于脚本文件位置，而非 cwd
         self._script_dir = os.path.dirname(os.path.abspath(__file__))
 
-        # ★ 自动截图开关 (默认关闭)
+        # 自动截图开关 (默认关闭)
         self.auto_screenshot_enabled: bool = False
         self._screenshot_counter: int = 0
 
-        # ★★★ v8.0: SOP 匹配状态追踪 (供提炼引擎判断是否需要生成/更新文本SOP) ★★★
+        # SOP 匹配状态追踪 (供提炼引擎判断是否需要生成/更新文本SOP)
         self._sop_matched: bool = False              # 本次会话中是否匹配到了文本 SOP
         self._sop_target_url: str = ""               # 首次 navigate 的目标 URL (用于提炼时确定 url_pattern)
         self._sop_match_reason: str = ""             # "matched" / "no_sop_found"
@@ -53,12 +51,7 @@ class BrowserToolRouter:
             return "unknown_site"
 
     def _get_sop_for_url(self, url: str) -> str:
-        """根据 URL 域名查找匹配的 SOP 提示词文件
-        ★ v4.4 修复:
-          1. 受 sop_enabled 模块开关控制
-          2. 使用 __file__ 目录而非 os.getcwd()
-          3. 同时搜索 cwd 和 script_dir 两个位置
-        """
+        """根据 URL 域名查找匹配的 SOP 文件。"""
         if not self._is_sop_enabled():
             return ""
 
@@ -72,7 +65,7 @@ class BrowserToolRouter:
             if len(parts) > 2:
                 possible_names.append('.'.join(parts[-2:]))
 
-            # ★ v4.4 修复: 搜索多个可能的 sops 目录
+            # 搜索多个可能的 sops 目录
             sop_dirs = [
                 os.path.join(self._script_dir, "sops"),       # 脚本同级
                 os.path.join(os.getcwd(), "sops"),             # 当前工作目录
@@ -102,7 +95,7 @@ class BrowserToolRouter:
             return ""
 
     def _try_recall_credentials_for_url(self, url: str) -> Dict[str, Any]:
-        """★ v4.4 新增: 统一的凭证查找方法，可在 navigate 和 snapshot 时复用"""
+        """查找与当前站点匹配的凭证。"""
         if not self.memory:
             return {"found": False, "message": "记忆系统未启用"}
 
@@ -174,7 +167,7 @@ class BrowserToolRouter:
             if url:
                 self.short_memory.add("page_visit", {"url": url, "action": action})
 
-        # ★★★ v4.4 修复: navigate 时注入 SOP + 凭证 ★★★
+        # navigate 时注入 SOP + 凭证
         if action == "navigate" and result.get("success"):
             url = result.get("url", "")
             self._inject_sop_and_credentials(result, url)
@@ -188,7 +181,7 @@ class BrowserToolRouter:
                         dl.get("size", 0), "",
                     )
 
-        # ★ 自动截图：每次浏览器动作成功后保存截图
+        # 自动截图：每次浏览器动作成功后保存截图
         if (self.auto_screenshot_enabled
                 and result.get("success")
                 and action in ("navigate", "act", "click_download",
@@ -280,12 +273,12 @@ class BrowserToolRouter:
             )
             result["_hint"] = "; ".join(hints) + "."
 
-    # ==================== Action 处理器 ====================
+    # Action 处理器
 
     async def _navigate(self, args: Dict) -> Dict:
         from datetime import datetime as _dt
 
-        # ★ BUG FIX (v8.1): 只在首次 navigate 时记录时间戳和目标 URL。
+        # 只在首次 navigate 时记录时间戳和目标 URL。
         # 原实现每次 navigate 都覆盖 _navigate_timestamp / _sop_target_url，
         # 导致提炼引擎用"最后一次跳转"的时间戳过滤 action trace，
         # 把登录、搜索等前期操作全部截断，最终只能提炼到末段（如下载页）的操作。
@@ -300,9 +293,9 @@ class BrowserToolRouter:
             new_tab=args.get("new_tab", False),
         )
 
-        # ★ v8.0: 记录 SOP 匹配状态 (供任务结束时提炼引擎判断是否需要生成新 SOP)
+        # 记录 SOP 匹配状态 (供任务结束时提炼引擎判断是否需要生成新 SOP)
         # 注: SOP 的实际注入由 execute() 调用 _inject_sop_and_credentials() 统一处理
-        # ★ BUG FIX (v8.1): _sop_target_url 同样只在首次 navigate 时设置，
+        # _sop_target_url 同样只在首次 navigate 时设置，
         # 防止后续页面跳转把 url_pattern 改为下载页 URL 而非任务起始页。
         # _sop_matched 也只在首次导航时确定：首次进入的网站决定了本次任务有无历史 SOP。
         if (result.get("success")
@@ -326,7 +319,7 @@ class BrowserToolRouter:
         return result
 
     async def _snapshot(self, args: Dict) -> Dict:
-        # ★ v7.1: 支持 focus_selector 聚焦扫描
+        # 支持 focus_selector 聚焦扫描
         focus_selector = args.get("focus_selector")
         result = await self.browser.snapshot(
             compact=True,
@@ -338,10 +331,10 @@ class BrowserToolRouter:
 
         url = self.browser.page.url
 
-        # ★★★ v4.4 关键修复: snapshot 时也注入 SOP 和凭证 ★★★
+        # snapshot 时也注入 SOP 和凭证
         self._inject_sop_and_credentials(result, url)
 
-        # ★★★ 登录表单检测 + 凭证明文展示 (凭证永远可用) ★★★
+        # 登录表单检测 + 凭证明文展示 (凭证永远可用)
         if result.get("login_form_detected"):
             if self.memory:
                 cred_check = self.memory.auto_recall_for_url(url)
@@ -378,7 +371,7 @@ class BrowserToolRouter:
                 "error": "act 需要 ref 参数。请先调用 snapshot 获取元素 ref。",
             }
 
-        # ★ v8.0: 记录操作前的元素信息和 URL (供文本SOP提炼引擎)
+        # 记录操作前的元素信息和 URL (供文本SOP提炼引擎)
         url_before = self.browser.page.url if self.browser.page and not self.browser.page.is_closed() else ""
         element_info = self.browser._ref_map.get(ref, {})
 
@@ -394,7 +387,7 @@ class BrowserToolRouter:
 
         url_after = self.browser.page.url if self.browser.page and not self.browser.page.is_closed() else ""
 
-        # ★★★ v8.0: 记录详细的 UI 动作到短期记忆 (文本SOP提炼引擎核心数据源) ★★★
+        # 动作记录供后续经验提炼使用
         if self.short_memory and result.get("success"):
             self.short_memory.add("browser_action", {
                 "ref": ref,
@@ -553,7 +546,7 @@ class BrowserToolRouter:
     async def _slide_captcha(self, args: Dict) -> Dict:
         """
         路由 slide_captcha action 到 BrowserManager.slide_captcha()
-        ★ 专门处理滑块拼图验证码 (Jigsaw Puzzle CAPTCHA)
+        处理滑块拼图验证码。
 
         LLM 可传入的参数:
           slider_ref       snapshot 返回的验证码区域 ref（优先，如 "e1"）

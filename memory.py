@@ -8,13 +8,7 @@ from urllib.parse import urlparse
 
 
 class MemoryManager:
-    """长期记忆管理器 - 持久化存储
-    ★ v8.0 重构 — 文本 SOP 架构:
-      核心收敛为两大支柱: "凭证 (Credential)" 和 "文本操作指南 (SOP)"
-      SOP 不再存储可回放的操作序列 (skill_sequence)，
-      而是由 LLM 将成功的 DOM 交互轨迹提炼为自然语言操作指南 (guide_text)，
-      按网址域名存储，下次访问时作为提示词注入给 LLM 参考。
-    """
+    """持久化存储凭证和按域名组织的文本操作经验。"""
 
     def __init__(self, memory_file: str = "./geonavigator_memory.json"):
         self.memory_file = Path(memory_file)
@@ -83,9 +77,9 @@ class MemoryManager:
             return {"success": True, "key": key, "action": "deleted"}
         return {"success": False, "error": f"记忆不存在: {key}"}
 
-    # ==================== ★ 自动凭证管理 ====================
+    # 自动凭证管理
 
-    # ==================== ★★ SOP 匹配 (v8.0 文本SOP) ====================
+    # SOP 匹配 (文本SOP)
 
     @staticmethod
     def _parse_sop_json(raw_value: str) -> Optional[Dict[str, Any]]:
@@ -214,13 +208,13 @@ class MemoryManager:
             return ""
 
     def auto_recall_for_url(self, url: str) -> Dict[str, Any]:
-        """★ v4.3 改进: 精确匹配优先，模糊匹配加权，减少误匹配"""
+        """优先精确匹配，并对模糊匹配结果加权。"""
         site_key = self.extract_site_key(url)
         if not site_key:
             return {"found": False, "credentials": [], "message": "无法从URL提取站点信息"}
 
         domain_parts = site_key.replace('.', ' ').split()
-        # ★ 修复: 保留 'data' 在 skip 列表中，改用 "至少2个关键词匹配" 策略降低误匹配
+        # 保留 'data' 在 skip 列表中，改用 "至少2个关键词匹配" 策略降低误匹配
         skip_words = {'com', 'org', 'net', 'cn', 'edu', 'gov', 'ac', 'co',
                        'www', 'ftp', 'http', 'https'}
         keywords = [p for p in domain_parts if p not in skip_words and len(p) > 2]
@@ -286,7 +280,7 @@ class MemoryManager:
             for entry in self.memories.values()
         )
 
-    # ==================== ★★★ v8.0: SOP 文本指南记忆核心 ★★★ ====================
+    # SOP 文本指南
 
     def store_sop(self, url_pattern: str, intent: str,
                   guide_text: str,
@@ -508,16 +502,12 @@ class MemoryManager:
 
 
 class ShortTermMemory:
-    """短期记忆 - 会话级上下文缓存
-    ★ v4.3 修复:
-      1. get_context_summary 增加长度限制
-      2. get_fingerprint: 用于检测上下文是否已变化（防重复注入）
-    """
+    """会话级上下文缓存。"""
 
     def __init__(self, max_items: int = 50):
         self.max_items = max_items
         self.items: List[Dict[str, Any]] = []
-        self._last_summary_hash: str = ""  # ★ 上次摘要的哈希
+        self._last_summary_hash: str = ""
 
     def add(self, event_type: str, data: Dict[str, Any]):
         self.items.append({
@@ -559,7 +549,7 @@ class ShortTermMemory:
         return summary
 
     def get_fingerprint(self) -> str:
-        """★ v4.3 新增: 返回当前状态的指纹，用于检测变化"""
+        """返回用于变化检测的当前状态指纹。"""
         import hashlib
         summary = self.get_context_summary()
         return hashlib.md5(summary.encode()).hexdigest()[:8]
@@ -568,7 +558,7 @@ class ShortTermMemory:
         self.items.clear()
         self._last_summary_hash = ""
 
-    # ==================== ★★★ v8.0: UI 点击流导出 (供文本SOP提炼引擎使用) ★★★ ====================
+    # UI 点击流导出 (供文本SOP提炼引擎使用)
 
     def export_action_trace(self, since_timestamp: Optional[str] = None) -> List[Dict[str, Any]]:
         """

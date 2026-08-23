@@ -40,7 +40,7 @@ class BrowserManager:
         # never stored here.
         self._page_state_signatures: Dict[str, str] = {}
 
-        # ★ 消融实验: 空间感知DOM 开关
+        # 消融实验: 空间感知DOM 开关
         self.som_enabled: bool = True
 
 
@@ -169,8 +169,8 @@ class BrowserManager:
             '--disable-blink-features=AutomationControlled',
         ]
 
-        # ★ 修复: 使用 Playwright 原生 proxy 参数，而非 --proxy-server chromium arg
-        # --proxy-server 不会被 BrowserContext 继承，且 DNS 仍走本地（会被污染）
+        # 使用 Playwright 原生 proxy 参数，而非 --proxy-server chromium arg
+        # proxy-server 不会被 BrowserContext 继承，且 DNS 仍走本地（会被污染）
         # Playwright 原生 proxy 会正确代理所有请求（包括 DNS 远程解析）
         launch_kwargs = {"headless": True, "args": args}
         if self._proxy_url:
@@ -297,7 +297,7 @@ class BrowserManager:
             ".kml", ".shp", ".7z", ".rar", ".gz",
         ])
 
-    # ==================== 多 Tab 与 导航 ====================
+    # 多 Tab 与 导航
 
     async def list_tabs(self) -> Dict[str, Any]:
         await self.ensure_browser()
@@ -476,9 +476,7 @@ class BrowserManager:
         await page.reload()
         return {"success": True, "url": page.url, "title": await page.title()}
 
-    # ==================================================================
-    # ★★★ 空间DOM★★★
-    # ==================================================================
+    # 空间DOM
 
     async def snapshot(self, compact: bool = True,
                        selector: Optional[str] = None,
@@ -488,7 +486,7 @@ class BrowserManager:
         Args:
             compact: 是否压缩输出
             selector: 旧参数，保留兼容
-            focus_selector: ★ v7.1 新增 — 聚焦扫描。
+            focus_selector: 聚焦扫描使用的 CSS 选择器。
                 传入 CSS 选择器 (如 '[role="dialog"]', '.popup-panel', '#download-panel')，
                 DOM 扫描将 **仅限于该容器内部的元素**，大幅减少噪音，
                 确保弹窗/面板内的文件链接不会被页面主体元素挤掉。
@@ -519,7 +517,7 @@ class BrowserManager:
             else:
                 print("📝 [空间感知DOM] 纯文本模式: DOM 扫描完成，跳过截图")
 
-            # ★★★ 空间感知DOM: 将 _box 转为可读 position ★★★
+            # 空间感知DOM: 将 _box 转为可读 position
             if self.som_enabled:
                 for ref_key in list(elements.keys()):
                     box = elements[ref_key].get("_box")
@@ -550,7 +548,7 @@ class BrowserManager:
                                    "回车"])
             ]
 
-            # ★★★ v4.4 强制规则: 搜索框永远用 Enter，不要点击任何按钮 ★★★
+            # 搜索框统一使用 Enter 提交
             if search_inputs:
                 for ref in search_inputs:
                     if ref in elements:
@@ -585,7 +583,7 @@ class BrowserManager:
                         elements[ref_key].pop(field, None)
                 print("🧪 [消融] 空间感知DOM 全部增强字段已清除 (position/context/has_bg/spatial_hint/visibility/row_context/column 等)")
 
-            # ★ v7.1: 从 DOM 结果中获取弹窗配额信息
+            # 从 DOM 结果中获取弹窗配额信息
             dialog_count = dom_result.get("dialog_element_count", 0)
             page_count = dom_result.get("page_element_count", 0)
 
@@ -624,7 +622,7 @@ class BrowserManager:
                 result["previous_state_signature"] = previous_signature
             self._page_state_signatures[state_key] = state_signature
 
-            # ★ v7.1: 聚焦模式提示
+            # 聚焦模式提示
             if focus_mode:
                 result["focus_selector"] = focus_selector
                 result["focus_mode"] = True
@@ -633,7 +631,7 @@ class BrowserManager:
                 result["interaction_hints"] = hints
                 result["message"] += "\n" + "\n".join(hints)
 
-            # ★ 滑块验证码自动检测
+            # 滑块验证码自动检测
             try:
                 slider_detected = await page.evaluate("""() => {
                     const sliderSelectors = [
@@ -676,7 +674,7 @@ class BrowserManager:
                 const isFocusMode = (scanRoot !== document);
 
                 function smartText(el) {
-                    // ★★★ v6.2: 深度隐式状态探测 — 从多源推断元素语义 ★★★
+                    // 深度隐式状态探测 — 从多源推断元素语义
 
                     // 辅助: 从图标 class / SVG <use> / data-icon 推断语义
                     function iconHint(container) {
@@ -734,7 +732,7 @@ class BrowserManager:
                             for (const [pat, label] of iconMap) {
                                 if (pat.test(cn)) return label;
                             }
-                            // ★ SVG <use xlink:href="#icon-xxx"> 匹配
+                            // SVG <use xlink:href="#icon-xxx"> 匹配
                             if (ic.tagName.toLowerCase() === 'svg') {
                                 const use = ic.querySelector('use');
                                 if (use) {
@@ -744,7 +742,7 @@ class BrowserManager:
                                         if (pat.test(href)) return label;
                                     }
                                 }
-                                // ★ SVG 自身的 aria-label
+                                // SVG 自身的 aria-label
                                 const svgLabel = (ic.getAttribute('aria-label') || '').toLowerCase();
                                 if (svgLabel) {
                                     for (const [pat, label] of iconMap) {
@@ -752,7 +750,7 @@ class BrowserManager:
                                     }
                                 }
                             }
-                            // ★ data-icon 属性
+                            // data-icon 属性
                             const dataIcon = (ic.getAttribute('data-icon')
                                 || ic.getAttribute('data-type') || '').toLowerCase();
                             if (dataIcon) {
@@ -769,7 +767,7 @@ class BrowserManager:
                         const cn = (typeof elem.className === 'string'
                             ? elem.className : '').toLowerCase();
                         const ttl = (elem.title || '').trim();
-                        // ★ 扩展 data-* 属性检测范围
+                        // 扩展 data-* 属性检测范围
                         const dataAttrs = [
                             'data-action', 'data-original-title', 'data-tooltip',
                             'data-tip', 'data-content', 'data-label', 'data-name',
@@ -783,7 +781,7 @@ class BrowserManager:
                         const ariaL = (elem.getAttribute('aria-label') || '').toLowerCase();
                         const combined = cn + ' ' + ttl.toLowerCase() + dtCombined + ' ' + ariaL;
 
-                        // ★ 如果 title 本身就是一个有意义的短语, 优先直接返回 title
+                        // 如果 title 本身就是一个有意义的短语, 优先直接返回 title
                         if (ttl && ttl.length >= 2 && ttl.length <= 30) {
                             return ttl;
                         }
@@ -812,8 +810,8 @@ class BrowserManager:
                         return '';
                     }
 
-                    // ★★★ v7.2 Fix-1: 优先取直接子文本节点，避免 innerText 递归
-                    //   拿到子菜单全部文本导致 >80 字符被丢弃 ★★★
+                    // 优先取直接子文本节点，避免 innerText 递归
+                    // 拿到子菜单全部文本导致 >80 字符被丢弃
                     let directText = '';
                     for (const child of el.childNodes) {
                         if (child.nodeType === 3) { // TEXT_NODE
@@ -830,7 +828,7 @@ class BrowserManager:
                     } else {
                         // fallback 1: innerText
                         t = (el.innerText || '').trim().replace(/\s+/g, ' ');
-                        // ★★★ v7.2 追加: Vue SSR 水合延迟兜底 ★★★
+                        // Vue SSR 水合延迟时改用 textContent
                         // Vue/Nuxt SSR 页面在 load 事件时可能尚未完成水合,
                         // innerText 可能为空, 但 textContent 已有内容
                         if (!t || t.length === 0) {
@@ -838,7 +836,7 @@ class BrowserManager:
                         }
                     }
 
-                    // ★ 核心: 如果文本是泛称("操作","按钮"等), 继续深挖语义
+                    // 如果文本是泛称("操作","按钮"等), 继续深挖语义
                     const ambiguousTexts = [
                         '操作', '按钮', '点击', '链接', '更多', '...',
                         '●', '•', '⋮', '⋯', '︙', '—', '-',
@@ -866,14 +864,14 @@ class BrowserManager:
                         return isAmbiguous ? t + ' ' + ah : ah;
                     }
 
-                    // ★ 从父元素属性推断 (向上查3层, 比原来多1层)
+                    // 从父元素属性推断 (向上查3层, 比原来多1层)
                     let parent = el.parentElement;
                     for (let d = 0; d < 3 && parent; d++) {
                         const ph = attrHint(parent);
                         if (ph) {
                             return isAmbiguous ? t + ' ' + ph : ph;
                         }
-                        // ★ 也检查父元素内的图标
+                        // 也检查父元素内的图标
                         if (d === 0) {
                             const parentIcon = iconHint(parent);
                             if (parentIcon) return isAmbiguous ? t + ' ' + parentIcon : parentIcon;
@@ -886,7 +884,7 @@ class BrowserManager:
                         || el.getAttribute('aria-label') || el.alt || '';
                     if (t.trim()) return t.trim().substring(0, 80);
 
-                    // ★★★ v7.2 Fix-1b: textContent 最终兜底 ★★★
+                    // 最后尝试 textContent
                     // Vue SSR/CSR 水合延迟时 innerText 为空但 textContent 有值
                     const tc = (el.textContent || '').trim().replace(/\s+/g, ' ');
                     if (tc && tc.length >= 2 && tc.length <= 80) {
@@ -943,7 +941,7 @@ class BrowserManager:
                     '[class*="top2"] li',
                     '[class*="menu-item"]', '[class*="menu_item"]',
                     '[class*="menu-mod"] a',
-                    // ★★★ v7.2 Fix-2: Vue/React SPA 导航项选择器 ★★★
+                    // Vue/React SPA 导航项选择器
                     '[class*="router-link"]', '[class*="nuxt-link"]',
                     'nav > ul > li > div', 'nav > ul > li > span',
                     'nav > ul > li', 'nav > div > div',
@@ -988,8 +986,8 @@ class BrowserManager:
                 }
 
                 const selectorSet = new Set(allEls);
-                // ★★★ v7.2 Fix-3: 提升 cursor:pointer 二次扫描配额
-                //   并对 nav/header 区域内的元素不计入配额 ★★★
+                // 提升 cursor:pointer 二次扫描配额
+                // 并对 nav/header 区域内的元素不计入配额
                 const MAX_CURSOR_EXTRA = 50;
                 let cursorExtra = 0;
 
@@ -1021,7 +1019,7 @@ class BrowserManager:
                         if (cs.cursor !== 'pointer') continue;
                         if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') continue;
 
-                        // ★ v7.2: 直接子文本 + textContent 兜底
+                        // 依次读取直接子文本和 textContent
                         let directChildText = '';
                         for (const child of el.childNodes) {
                             if (child.nodeType === 3) {
@@ -1058,7 +1056,7 @@ class BrowserManager:
                     }
                 } catch(e) {}
 
-                // ★★★ 第三遍: 验证码图片兜底扫描 ★★★
+                // 最后扫描邻近验证码输入框的图片
                 // 中国网站验证码 <img> 的 src 往往不含 captcha/verify 等关键词
                 // 靠 CSS 选择器匹配不到。反向策略: 找到验证码输入框 → 向上找附近 <img>
                 try {
@@ -1121,11 +1119,7 @@ class BrowserManager:
                 const results = [];
                 let idCounter = 0;
 
-                // ★★★ v7.1: 弹窗感知的双层元素配额 ★★★
-                // 问题: 旧方案单一 200 上限, 复杂页面 (如 Earthdata Search) 的
-                //       弹窗/面板内元素 (如文件下载链接) 会被页面主体元素挤掉
-                // 方案: 分层配额 — dialog 层 50 + page 层 250 = 总上限 300
-                //       聚焦模式下不分层, 直接 300 上限
+                // 弹窗和页面主体使用独立配额，避免弹窗元素被主体元素挤出结果集
                 const MAX_DIALOG = 50;     // 弹窗/浮层专属配额
                 const MAX_PAGE = 250;      // 页面主体配额
                 const MAX_FOCUS = 300;     // 聚焦模式总配额
@@ -1145,7 +1139,7 @@ class BrowserManager:
                             || /modal|popup|popover|popout|drawer|overlay|dropdown-menu|panel-body|flyout|tooltip-content/.test(combined)) {
                             return true;
                         }
-                        // ★ 额外检测: 高 z-index + position:fixed/absolute 的浮层
+                        // 高 z-index 的 fixed/absolute 元素也视为浮层
                         if (d <= 3) {
                             try {
                                 const cs = window.getComputedStyle(p);
@@ -1257,7 +1251,7 @@ class BrowserManager:
                         if (/captcha|verify|vcode|checkcode|yzm|yanzheng/.test(srcLower)) {
                             elemType = 'captcha_image';
                         } else {
-                            // ★ 兜底: 如果这个 img 是通过验证码输入框反向扫描加进来的，也标记为 captcha_image
+                            // 邻近验证码输入框的图片也标记为 captcha_image
                             const nearbyInput = el.closest && el.closest('div,td,span,form');
                             if (nearbyInput) {
                                 const ci = nearbyInput.querySelector(
@@ -1338,9 +1332,8 @@ class BrowserManager:
                         text: text || ariaInfo.aria_label || tag,
                     };
 
-                    // ★★★ v7.2 Fix-C: 为纯图标推断的名称追加行内上下文 ★★★
-                    // 问题: 页面上多个 [下载] 按钮名称完全相同, LLM 无法区分
-                    // 方案: 如果名称是图标推断 (以 [ 开头), 搜索最近的兄弟/父级文本作为后缀
+                    // 为纯图标推断的名称追加行内上下文
+                    // 为同名图标追加邻近文本以便区分
                     if (info.text && info.text.startsWith('[') && info.text.endsWith(']')) {
                         let siblingCtx = '';
                         // 策略1: 向上查3层父容器, 取除自身外的兄弟文本
@@ -1406,7 +1399,7 @@ class BrowserManager:
                     if (ariaInfo.disabled)
                         info.disabled = true;
 
-                    // ★★★ v6.2 表格语义增强: row_context + column ★★★
+                    // 表格语义增强: row_context + column
                     let tr = el.closest('tr');
                     if (tr) {
                         const tds = tr.querySelectorAll('td, th');
@@ -1446,7 +1439,7 @@ class BrowserManager:
                                     }
                                     if (headerRow && headerRow !== tr) {
                                         const ths = headerRow.querySelectorAll('th, td');
-                                        // ★ 考虑 colspan: 通过累加 colspan 映射到逻辑列号
+                                        // 考虑 colspan: 通过累加 colspan 映射到逻辑列号
                                         let logicCol = 0;
                                         for (let hi = 0; hi < ths.length; hi++) {
                                             const span = parseInt(ths[hi].getAttribute('colspan')) || 1;
@@ -1478,7 +1471,7 @@ class BrowserManager:
                         Math.round(rect.width), Math.round(rect.height)
                     ];
 
-                    // ★★★ 空间感知DOM增强: 祖先上下文 (供纯文本模型定位) ★★★
+                    // 空间感知DOM增强: 祖先上下文 (供纯文本模型定位)
                     try {
                         let ancestors = [];
                         let p = el.parentElement;
@@ -1514,7 +1507,7 @@ class BrowserManager:
                         }
                     } catch(e) {}
 
-                    // ★★★ 空间感知DOM增强: 视觉线索 (颜色/字号) ★★★
+                    // 空间感知DOM增强: 视觉线索 (颜色/字号)
                     try {
                         const bgColor = style.backgroundColor;
                         const fontSize = parseInt(style.fontSize);
@@ -1533,7 +1526,7 @@ class BrowserManager:
                     idCounter++;
                 });
 
-                // ★★★ v6.2 Second-pass: 计算相对拓扑 spatial_hint ★★★
+                // Second-pass: 计算相对拓扑 spatial_hint
                 // 收集地标元素 (搜索框、登录输入框、主按钮、下载按钮)
                 const landmarks = [];
                 for (const r of results) {
@@ -1574,7 +1567,7 @@ class BrowserManager:
                             const dist = Math.sqrt(dx * dx + dy * dy);
                             if (dist > 500 || dist >= bestDist) continue;
 
-                            // ★ 更精确的方向判断: 用角度而非简单阈值
+                            // 根据角度判断相对方向
                             let rel = '';
                             const absDx = Math.abs(dx), absDy = Math.abs(dy);
                             if (absDy < lh * 0.8 && absDx > 10) {
@@ -1642,7 +1635,7 @@ class BrowserManager:
                     elem_info["row_context"] = info["row_context"]
                 if info.get("column"):
                     elem_info["column"] = info["column"]
-                # ★★★ 空间感知DOM增强字段 ★★★
+                # 空间感知DOM增强字段
                 if info.get("context"):
                     elem_info["context"] = info["context"]
                 if info.get("has_bg"):
@@ -1663,8 +1656,8 @@ class BrowserManager:
                     "_geo_id": idx,
                     "_source": "dom_scan",
                 }
-                # ★ 同时存坐标，供 slide_captcha 等工具直接用已知坐标操作，
-                #   避免动态组件重绘后 geo-id locator 失效导致 bounding_box 超时
+                # 同时存坐标，供 slide_captcha 等工具直接用已知坐标操作，
+                # 避免动态组件重绘后 geo-id locator 失效导致 bounding_box 超时
                 if "box" in info:
                     ref_map_entry["_box"] = info["box"]  # [x, y, w, h]
                 self._ref_map[ref_key] = ref_map_entry
@@ -1683,7 +1676,7 @@ class BrowserManager:
                 "success": True,
                 "elements": elements,
                 "login_form_detected": has_login,
-                # ★ v7.1: 弹窗配额统计
+                # 弹窗配额统计
                 "dialog_element_count": parsed.get("dialog_element_count", 0),
                 "page_element_count": parsed.get("page_element_count", 0),
             }
@@ -1806,7 +1799,7 @@ class BrowserManager:
             print(f"⚠️ [Stage3] 空间感知DOM 渲染失败: {e}")
             return image_path
 
-    # ==================== ★ 空间感知DOM: 页面布局摘要 ★ ====================
+    # 空间感知DOM: 页面布局摘要
 
     def _generate_layout_summary(self, elements: Dict[str, Any]) -> str:
         """生成页面布局的文本描述，为纯文本模型提供空间理解"""
@@ -1877,7 +1870,6 @@ class BrowserManager:
         if form_elements:
             parts.append(f"表单区域包含: {', '.join(form_elements[:6])}")
 
-        # ★★★ v7.2 Fix-4: 显式列出导航栏元素名称 ★★★
         if nav_elements:
             nav_names = [
                 f"{r}({elements[r].get('name', '???')[:20]})"
@@ -1908,7 +1900,7 @@ class BrowserManager:
 
         return " | ".join(parts) if parts else ""
 
-    # ==================== ★ 新 Tab 下载等待器 ★ ====================
+    # 新标签页下载
 
     async def _wait_for_new_tab_download(self, new_pages: list,
                                           timeout_seconds: float = 30,
@@ -2207,7 +2199,7 @@ class BrowserManager:
 
         return collected
 
-    # ==================== Act — 统一交互 ====================
+    # Act — 统一交互
 
     async def act(self, ref: str, action_type: str, text: str = "",
                   key: str = "", to_ref: str = "", option: str = "",
@@ -2236,18 +2228,17 @@ class BrowserManager:
         try:
             locator = self._resolve_ref_locator(page, ref_info)
 
-            # ★ v4.4 修复: 点击时自动寻找最近的 <a href>，确保导航生效
+            # 点击时自动寻找最近的 <a href>，确保导航生效
             # 场景1: 容器 <div> 包裹 <a href> → 检查子元素
             # 场景2: <a href> 包裹 <h3> → 检查父元素 (TPDC 搜索结果)
-            #
-            # ★★★ 关键安全限制: 仅当元素本身不是可交互标签时才升级 ★★★
+            # 安全限制: 仅当元素本身不是可交互标签时才升级
             # input/button/select/textarea/a 这些标签本身就应该被直接点击
             # 不应该向上查找父级 <a href>，否则会"劫持"到附近的外部链接
             if action_type in ("click", "dblclick"):
                 try:
                     elem_role = ref_info.get("role", "")
                     elem_name = ref_info.get("name", "").lower()
-                    # ★ 仅对非原生可交互元素执行链接升级
+                    # 仅对非原生可交互元素执行链接升级
                     is_native_interactive = elem_role in (
                         "input_text", "input_password", "input_email", "input_search",
                         "input_number", "input_tel", "input_url", "input_file",
@@ -2255,7 +2246,7 @@ class BrowserManager:
                         "button", "dropdown", "textarea", "checkbox", "radio",
                         "combobox", "switch", "slider",
                     )
-                    # ★★★ v7.2 Fix-A: 图标按钮 / 操作类元素不做链接升级 ★★★
+                    # 图标按钮 / 操作类元素不做链接升级
                     is_action_icon = elem_role in (
                         "clickable_icon", "image", "clickable_text", "clickable_link",
                         "clickable_cell", "clickable",
@@ -2377,7 +2368,7 @@ class BrowserManager:
 
             self._new_pages_since_last_action.clear()
 
-            # ★★★ v7.2 Fix-B: Vue SPA geo-id 失效坐标回退 ★★★
+            # Vue SPA geo-id 失效坐标回退
             async def _click_with_fallback(loc, ref_inf, act_type, tout):
                 """先尝试 locator 点击，失败后用坐标兜底"""
                 try:
@@ -2743,7 +2734,7 @@ class BrowserManager:
     def _invalidate_refs(self):
         self._ref_snapshot_id += 1
 
-    # ==================== 其他工具 ====================
+    # 其他工具
 
     async def screenshot(self, filename: Optional[str] = None,
                          full_page: bool = False,
@@ -3102,7 +3093,7 @@ class BrowserManager:
             result["dialog"] = self.last_dialog
             self.last_dialog = None
 
-    # ==================== 滑块拼图验证码处理 (Jigsaw Puzzle CAPTCHA) ====================
+    # 滑块拼图验证码处理 (Jigsaw Puzzle CAPTCHA)
 
     async def slide_captcha(
         self,
@@ -3116,8 +3107,6 @@ class BrowserManager:
     ) -> Dict[str, Any]:
         """
         处理滑块拼图验证码 (Jigsaw Puzzle CAPTCHA)。
-
-        ★ 专门针对拼图类型: 背景图上有一个拼图形缺口，用户需要将拼图块水平拖动到缺口位置使其重合。
 
         完整流程：
           1. 定位验证码区域，找到拖拽按钮（handle）坐标
@@ -3137,7 +3126,7 @@ class BrowserManager:
         if not page:
             return {"success": False, "error": "无活动标签页"}
 
-        # ── 获取验证码整体区域坐标 ────────────────────────────────────
+        # 获取验证码整体区域坐标
         captcha_bounds = None
         if slider_ref and slider_ref in self._ref_map:
             stored = self._ref_map[slider_ref].get("_box")
@@ -3152,7 +3141,7 @@ class BrowserManager:
             if captcha_bounds:
                 print(f"  📌 [PuzzleCaptcha] 自动检测到验证码区域: {captcha_bounds}")
 
-        # ── 找拖拽按钮坐标 ────────────────────────────────────────────
+        # 找拖拽按钮坐标
         handle_pos = None
         if captcha_bounds:
             handle_pos = await self._find_handle_in_captcha(page, captcha_bounds)
@@ -3170,7 +3159,7 @@ class BrowserManager:
                 return {"success": False, "error": "未找到滑块按钮，请传入 slider_ref"}
             handle_locator = page.locator(resolved_sel).first
 
-        # ── 加载人类轨迹库 ────────────────────────────────────────────
+        # 加载人类轨迹库
         tracks = self._load_slider_tracks()
 
         for attempt in range(1, max_retries + 1):
@@ -3186,12 +3175,12 @@ class BrowserManager:
                     hx = box["x"] + box["width"] / 2
                     hy = box["y"] + box["height"] / 2
 
-                # ── 计算拖拽距离（纯拼图模式）──────────────────────────
+                # 计算拖拽距离（纯拼图模式）
                 if drag_distance is not None:
                     dist = float(drag_distance)
                     method = "manual"
                 else:
-                    # ★ 核心: 检测拼图缺口位置并计算拖拽距离
+                    # 检测拼图缺口位置并计算拖拽距离
                     dist, method = await self._detect_puzzle_gap(
                         page, captcha_bounds, bg_selector, piece_selector, hx
                     )
@@ -3213,11 +3202,11 @@ class BrowserManager:
 
                 print(f"     拖拽距离: {dist:.1f}px  method={method}")
 
-                # ── 执行人类轨迹拖拽 ──────────────────────────────────
+                # 执行人类轨迹拖拽
                 await self._human_track_drag(page, hx, hy, dist, tracks)
                 await asyncio.sleep(0.9)
 
-                # ── 判断是否通过 ──────────────────────────────────────
+                # 判断是否通过
                 if await self._check_puzzle_passed(page, captcha_bounds):
                     print(f"  ✅ [PuzzleCaptcha] 验证通过！dist={dist:.0f} method={method}")
                     return {"success": True, "method": method,
@@ -3243,7 +3232,7 @@ class BrowserManager:
         return {"success": False, "error": f"拼图验证重试 {max_retries} 次后仍失败",
                 "attempts": max_retries}
 
-    # ── 拼图缺口检测（核心算法）────────────────────────────────────────
+    # 拼图缺口检测
 
     async def _detect_puzzle_gap(
         self, page,
@@ -3253,7 +3242,7 @@ class BrowserManager:
         handle_x: float,
     ) -> Tuple[float, str]:
         """
-        ★ 拼图验证码核心: 识别缺口位置并计算精确拖拽距离。
+        识别拼图缺口位置并计算拖拽距离。
 
         策略:
           1. 定位 bg(背景含缺口) 和 piece(拼图块) 两个 canvas/img 元素
@@ -3269,9 +3258,9 @@ class BrowserManager:
             import asyncio as _asyncio
             await _asyncio.sleep(0.3)  # 等待渲染完成
 
-            # ── ★★★ v7.3 优先: 从 JS 组件直接提取缺口坐标 ★★★ ─────────
+            # 优先: 从 JS 组件直接提取缺口坐标
             # vue-slide-verify 等组件将缺口 x 存储在组件实例中 (this.x),
-            # 直接读取比视觉检测更精确 (误差=0)。
+            # 优先读取组件状态，失败后再使用视觉检测
             js_result = await self._extract_gap_from_js(page)
             if js_result is not None:
                 js_gap = js_result.get("block_x", 0)
@@ -3282,7 +3271,7 @@ class BrowserManager:
                           f"(w={js_result.get('w','?')} ratio={ratio:.4f})")
                     return max(float(js_drag), 5.0), "js_extract"
 
-            # ── 找 bg 和 piece 元素 ──────────────────────────────────────
+            # 找 bg 和 piece 元素
             info = await self._find_puzzle_elements(page, captcha_bounds)
             bg_idx     = info.get("bg_idx")
             piece_idx  = info.get("piece_idx")
@@ -3294,7 +3283,7 @@ class BrowserManager:
                 print("  ⚠️  [puzzle] 找不到 bg/piece 元素")
                 return -1.0, "no_elements"
 
-            # ── 分别提取图像 ─────────────────────────────────────────────
+            # 分别提取图像
             bg_result    = await self._screenshot_captcha_element(page, captcha_bounds, bg_idx)
             piece_result = await self._screenshot_captcha_element(page, captcha_bounds, piece_idx)
 
@@ -3311,10 +3300,10 @@ class BrowserManager:
             print(f"  📷 [puzzle] bg={len(bg_bytes)}B (img_w={bg_img_width})  "
                   f"piece={len(piece_bytes)}B (img_w={piece_result['img_width']})")
 
-            # ── ★★★ v7.2: 检测 piece 不透明区域并裁剪 ★★★ ──────────────
+            # 检测 piece 不透明区域并裁剪
             # ddddocr 内部用 cv2.imdecode 读取图片, 透明像素变成黑色(0,0,0),
             # 这些虚假的黑色边框会拉偏模板匹配结果(gap_x 系统性偏小)。
-            # 修复: 检测 piece 图像中的不透明边界框, 裁剪后再匹配。
+            # 检测 piece 图像中的不透明边界框, 裁剪后再匹配。
             piece_opaque_left = 0   # 不透明区域左边缘在 piece 图像中的 x 偏移
             piece_cropped_bytes = piece_bytes  # 裁剪后的 piece (默认=原始)
             try:
@@ -3351,9 +3340,9 @@ class BrowserManager:
             except Exception as crop_e:
                 print(f"  ⚠️  [piece crop] 裁剪异常: {crop_e}")
 
-            # ── ★ 方法0 (优先): 亮度分析检测缺口 ★ ────────────────────
+            # 方法0 (优先): 亮度分析检测缺口
             # vue-slide-verify 的缺口区域有 rgba(255,255,255,0.7) 白色覆盖,
-            # 亮度分析比模板匹配更精确 (不受 piece 形状/透明度干扰)
+            # 亮度分析不受 piece 形状和透明度影响
             gap_x_img = -1
             method_used = "unknown"
             try:
@@ -3365,7 +3354,7 @@ class BrowserManager:
             except Exception as br_e:
                 print(f"  ⚠️  [brightness] 失败: {br_e}")
 
-            # ── 方法1: ddddocr slide_match ────────────────────────────────
+            # 方法1: ddddocr slide_match
             if gap_x_img <= 2:
                 try:
                     from ddddocr import DdddOcr as _DdddOcr
@@ -3374,15 +3363,15 @@ class BrowserManager:
                     except TypeError:
                         det = _DdddOcr(det=False, ocr=False)
 
-                    # ★ 用裁剪后的 piece (无透明黑边) 做匹配
+                    # 用裁剪后的 piece (无透明黑边) 做匹配
                     res = det.slide_match(piece_cropped_bytes, bg_bytes, simple_target=True)
                     raw_gap_x = res["target"][0]
                     print(f"  🔍 [ddddocr] 原始缺口 x={raw_gap_x}px (裁剪后图片坐标)")
 
-                    # ★★★ 坐标修正: ddddocr 返回的是裁剪后 piece 在 bg 中的位置,
-                    #   即不透明区域左边缘应该在 bg 中的 x。
-                    #   但我们需要的是 piece CANVAS 左边缘应该在 bg 中的位置,
-                    #   所以要减去 opaque_left 偏移。
+                    # 坐标修正: ddddocr 返回的是裁剪后 piece 在 bg 中的位置,
+                    # 即不透明区域左边缘应该在 bg 中的 x。
+                    # 但我们需要的是 piece CANVAS 左边缘应该在 bg 中的位置,
+                    # 所以要减去 opaque_left 偏移。
                     gap_x_img = raw_gap_x - piece_opaque_left
                     print(f"  📐 [ddddocr] 修正后 canvas_x={gap_x_img}px "
                           f"(raw={raw_gap_x} - opaque_left={piece_opaque_left})")
@@ -3403,10 +3392,10 @@ class BrowserManager:
                 except Exception as e:
                     print(f"  ⚠️  [ddddocr] 失败: {e}，尝试 OpenCV 方法")
 
-            # ── 方法2: OpenCV 模板匹配（Canny边缘 + 模板匹配）──────────
+            # 方法2: OpenCV 模板匹配（Canny边缘 + 模板匹配）
             if gap_x_img <= 2:
                 try:
-                    # ★ 使用裁剪后的 piece 避免黑色透明边框干扰模板匹配
+                    # 使用裁剪后的 piece 避免黑色透明边框干扰模板匹配
                     raw_cv = self._cv_detect_puzzle_gap(bg_bytes, piece_cropped_bytes)
                     if raw_cv > 2:
                         gap_x_img = raw_cv
@@ -3415,7 +3404,7 @@ class BrowserManager:
                 except Exception as cv_e:
                     print(f"  ⚠️  [OpenCV] 失败: {cv_e}")
 
-            # ── 方法3: 纯 Canny 边缘检测找缺口矩形 ─────────────────────
+            # 方法3: 纯 Canny 边缘检测找缺口矩形
             if gap_x_img <= 2:
                 try:
                     gap_x_img = self._cv_canny_detect_puzzle_gap(bg_bytes)
@@ -3425,7 +3414,7 @@ class BrowserManager:
                 except Exception as canny_e:
                     print(f"  ⚠️  [Canny] 失败: {canny_e}")
 
-            # ── 方法4: 像素列方差检测（特征突变列 = 缺口边缘）─────────
+            # 方法4: 像素列方差检测（特征突变列 = 缺口边缘）
             if gap_x_img <= 2:
                 try:
                     gap_x_img = self._cv_variance_detect_puzzle_gap(bg_bytes)
@@ -3439,33 +3428,29 @@ class BrowserManager:
                 print("  ⚠️  [puzzle] 所有视觉方法均失败，降级到启发式")
                 return -1.0, "all_methods_failed"
 
-            # ── ★★★ v7.2: 统一的不透明偏移修正 ★★★ ──────────────────────
+            # 统一的不透明偏移修正
             # 所有检测方法返回的 gap_x_img 都是 "缺口形状" 或 "裁剪后piece" 在 bg 中的位置。
             # 对于 ddddocr: 已在上面减去了 piece_opaque_left (canvas 位置)
             # 对于 OpenCV template: 同上 (使用了裁剪后的 piece, 返回值也是形状位置)
-            #   → 需要减 piece_opaque_left 换算成 canvas 位置
+            # → 需要减 piece_opaque_left 换算成 canvas 位置
             # 对于 Canny/Variance: 找的是 bg 中缺口形状的左边缘
-            #   → 也需要减 piece_opaque_left 换算成 canvas 位置
-            #
-            # ddddocr 的修正已在上面完成。对其他方法统一修正:
+            # → 也需要减 piece_opaque_left 换算成 canvas 位置
+            # ddddocr 的修正已在上面完成。对其他方法统一修正
             if method_used != "ddddocr" and piece_opaque_left > 0:
                 print(f"  📐 [{method_used}] 修正 opaque offset: "
                       f"{gap_x_img} - {piece_opaque_left} = {gap_x_img - piece_opaque_left}")
                 gap_x_img = gap_x_img - piece_opaque_left
 
-            # ── 换算到页面拖拽距离 ───────────────────────────────────────
-            # ★★★ v7.2 修复: 统一的坐标空间换算公式 ★★★
-            #
-            #   gap_x_img 是在提取图像自身坐标系中的值:
-            #     - canvas.toDataURL() → 图像宽度 = canvas.width (内部缓冲区分辨率)
-            #     - loc.screenshot()   → 图像宽度 = CSS display width
-            #
-            #   通用换算公式:
-            #     gap_page_x = bg_rect.left + gap_x_img * (display_width / img_width)
-            #
-            #   当 toDataURL: display_w=310, img_w=340 → scale=0.91 (缩小)
-            #   当 screenshot: display_w=310, img_w=310 → scale=1.0 (不缩放)
-            #   两种情况都正确!
+            # 换算到页面拖拽距离
+            # 统一的坐标空间换算公式
+            # gap_x_img 是在提取图像自身坐标系中的值
+            # canvas.toDataURL() → 图像宽度 = canvas.width (内部缓冲区分辨率)
+            # loc.screenshot() → 图像宽度 = CSS display width
+            # 通用换算公式
+            # gap_page_x = bg_rect.left + gap_x_img * (display_width / img_width)
+            # 当 toDataURL: display_w=310, img_w=340 → scale=0.91 (缩小)
+            # 当 screenshot: display_w=310, img_w=310 → scale=1.0 (不缩放)
+            # 两种情况都正确!
             if bg_rect:
                 display_w = bg_rect["width"]
                 scale = display_w / bg_img_width if bg_img_width > 0 else 1.0
@@ -3475,7 +3460,7 @@ class BrowserManager:
             else:
                 gap_page_x = (captcha_bounds["x"] + 8 + gap_x_img) if captcha_bounds else handle_x + gap_x_img
 
-            # ★ 用拼图块的当前 left 位置计算距离（比 handle_x 更精确）
+            # 用拼图块的当前 left 位置计算距离（比 handle_x 更精确）
             if piece_rect:
                 piece_current_x = piece_rect["left"]
                 dist = gap_page_x - piece_current_x
@@ -3486,9 +3471,9 @@ class BrowserManager:
                 print(f"  ✅ [{method_used}] gap_page_x={gap_page_x:.1f} "
                       f"handle_x={handle_x:.1f} dist={dist:.1f}px (fallback to handle)")
 
-            # ── ★★★ v7.3: vue-slide-verify 滑块-拼图非线性缩放修正 ★★★ ──
-            # vue-slide-verify 源码:
-            #   blockLeft = ((w - 40 - 20) / (w - 40)) * moveX
+            # vue-slide-verify 滑块-拼图非线性缩放修正
+            # vue-slide-verify 源码
+            # blockLeft = ((w - 40 - 20) / (w - 40)) * moveX
             # 即拼图移动量 < 鼠标拖拽量。视觉检测得到的 dist 是拼图需要移动的距离(=block_x),
             # 但实际需要拖拽的鼠标距离 = dist / ratio = dist * (w-40)/(w-60)
             # 只对已知是 slide-verify 的组件做此修正(通过检测 DOM class 判断)
@@ -3528,18 +3513,18 @@ class BrowserManager:
             import traceback as _tb; _tb.print_exc()
             return -1.0, "gap_detect_error"
 
-    # ── 拼图元素定位 ──────────────────────────────────────────────────
+    # 拼图元素定位
 
     async def _find_puzzle_elements(self, page, captcha_bounds: Optional[Dict]) -> Dict:
         """
         在验证码区域内找 bg(背景含缺口) 和 piece(拼图块) 元素。
 
-        ★ 针对拼图验证码优化的识别策略:
+        识别策略:
           1. class 含 'bg'/'background'/'verify-img' → bg；含 'block'/'piece'/'jigsaw'/'puzzle' → piece
           2. 面积最大 → bg；绝对定位/面积较小 → piece
           3. 同尺寸 canvas: DOM 顺序靠前 = bg，靠后 = piece
-          4. ★ 新增: 检测 z-index，高层 = piece（拼图块浮在背景上方）
-          5. ★ 新增: 返回 piece_rect（拼图块当前页面坐标，用于精确距离计算）
+          4. 检测 z-index，高层元素作为 piece
+          5. 返回 piece_rect 供距离计算
         """
         if not captcha_bounds:
             return {}
@@ -3613,17 +3598,17 @@ class BrowserManager:
                 }
             }
 
-            // ★★★ v7.2 最终修正: 基于水平位置确定 piece/bg ★★★
-            // 核心规则: 拼图块(piece)初始位于左侧，缺口(gap)在背景图(bg)的右侧区域。
+            // 根据水平位置校验 piece/bg
+            // 规则: 拼图块(piece)初始位于左侧，缺口(gap)在背景图(bg)的右侧区域。
             // 因此 left 值更小的 = piece，left 值更大的(或尺寸更大铺满区域的) = bg。
-            // 当两个元素位置重叠(piece浮在bg上方)时:
-            //   面积更大/宽度更大的 = bg, 面积更小/位置偏左的 = piece
+            // 当两个元素位置重叠(piece浮在bg上方)时
+            // 面积更大/宽度更大的 = bg, 面积更小/位置偏左的 = piece
             if (bgIdx!==null && pieceIdx!==null && bgIdx!==pieceIdx) {
                 const bgEl2 = els.find(e=>e.i===bgIdx);
                 const pcEl2 = els.find(e=>e.i===pieceIdx);
                 if (bgEl2 && pcEl2) {
                     // 情况A: 两个元素尺寸差异明显 (非 same-size canvas)
-                    //   较小的那个就是 piece, 但还要验证它在左侧
+                    // 较小的那个就是 piece, 但还要验证它在左侧
                     const sameSize2 = Math.abs(bgEl2.width-pcEl2.width)<5 && Math.abs(bgEl2.height-pcEl2.height)<5;
                     if (!sameSize2) {
                         // 如果当前 bg 的面积反而更小 → 说明标记反了
@@ -3664,11 +3649,11 @@ class BrowserManager:
             print(f"  🔬 [puzzle] 元素: {result['debug']}")
         return result or {}
 
-    # ── ★★★ v7.3: JS 直接提取缺口位置 ★★★ ────────────────────────────
+    # JS 直接提取缺口位置
 
     async def _extract_gap_from_js(self, page) -> Optional[Dict]:
         """
-        ★ v7.3: 从 JavaScript 组件实例中直接提取缺口坐标并计算精确拖拽距离。
+        从 JavaScript 组件实例中提取缺口坐标并计算拖拽距离。
 
         vue-slide-verify 关键源码:
           handleMoveEvent(e) {
@@ -3689,7 +3674,7 @@ class BrowserManager:
         """
         try:
             result = await page.evaluate("""() => {
-                // ★ 策略1: 从 Vue 2/3 组件实例读取 block_x 和 w
+                // 策略1: 从 Vue 2/3 组件实例读取 block_x 和 w
                 const containers = document.querySelectorAll(
                     '.slide-verify, [class*="slide-verify"], [class*="slider-verify"]'
                 );
@@ -3742,7 +3727,7 @@ class BrowserManager:
                             if (typeof data.sliderWidth === 'number') sliderBtnW = data.sliderWidth;
                             if (typeof vm.$props?.sliderWidth === 'number') sliderBtnW = vm.$props.sliderWidth;
 
-                            // ★★★ 核心: 反算拖拽距离 ★★★
+                            // 反算拖拽距离
                             // blockLeft = ((w - sliderBtnW - blockOffset) / (w - sliderBtnW)) * moveX
                             // → moveX = blockX * (w - sliderBtnW) / (w - sliderBtnW - blockOffset)
                             const denominator = w - sliderBtnW - blockOffset;
@@ -3792,7 +3777,7 @@ class BrowserManager:
                     }
                 }
 
-                // ★ 策略2: 从 React fiber 读取
+                // 策略2: 从 React fiber 读取
                 const reactContainers = document.querySelectorAll(
                     '[class*="slide"], [class*="captcha"], [class*="verify"]'
                 );
@@ -3836,7 +3821,7 @@ class BrowserManager:
 
     def _detect_gap_by_brightness(self, bg_bytes: bytes) -> float:
         """
-        ★ v7.3: 通过亮度分析检测 bg 中的缺口位置。
+        通过亮度分析检测背景图中的缺口位置。
 
         vue-slide-verify 在 bg canvas 上用 rgba(255,255,255,0.7~0.8) 填充缺口区域,
         形成一个比周围明显更亮的矩形区域。通过逐列亮度分析可精确定位。
@@ -3913,7 +3898,7 @@ class BrowserManager:
         """
         对验证码区域内第 target_idx 个 img/canvas 元素提取图像。
 
-        ★★★ v7.2 核心修复: 对 canvas 元素使用 toDataURL() 提取原始缓冲区数据,
+        对 canvas 元素使用 toDataURL() 提取原始缓冲区数据，
         避免 loc.screenshot() 捕获屏幕合成像素导致的图层污染。
 
         slide-verify 组件中 piece canvas 以 position:absolute 浮在 bg canvas 上方,
@@ -3934,7 +3919,7 @@ class BrowserManager:
         if not captcha_bounds:
             return None
         try:
-            # ★★★ 优先尝试 canvas.toDataURL() 提取纯净缓冲区 ★★★
+            # 优先通过 canvas.toDataURL() 读取缓冲区
             canvas_data = await page.evaluate("""([bounds, localIdx]) => {
                 const {x:bx,y:by,width:bw,height:bh} = bounds;
                 const imgAreaBottom = by + bh * 0.78;
@@ -3982,7 +3967,7 @@ class BrowserManager:
             if not canvas_data:
                 return None
 
-            # 情况1: canvas.toDataURL() 成功 — 纯净缓冲区数据
+            # canvas.toDataURL() 成功时直接返回缓冲区数据
             if canvas_data.get("type") == "canvas_buffer":
                 import base64
                 raw_bytes = base64.b64decode(canvas_data["data"])
@@ -4026,7 +4011,7 @@ class BrowserManager:
     async def _get_bg_image_rect(self, page, captcha_bounds, bg_selector):
         return None
 
-    # ── OpenCV 拼图缺口检测方法 ──────────────────────────────────────
+    # OpenCV 拼图缺口检测方法
 
     def _cv_detect_puzzle_gap(self, bg_bytes: bytes, piece_bytes: bytes) -> float:
         """
@@ -4129,7 +4114,7 @@ class BrowserManager:
 
     def _cv_variance_detect_puzzle_gap(self, bg_bytes: bytes) -> float:
         """
-        ★ 新增方法: 像素列方差突变检测。
+        使用像素列方差突变检测缺口。
         拼图缺口边缘处，垂直方向的像素值会有显著突变。
         通过计算每一列像素的方差变化率来定位缺口左边缘。
         """
@@ -4180,7 +4165,7 @@ class BrowserManager:
         print(f"  📐 [variance] 能量突变: x={peak_idx} peak={peak_val:.1f} mean={mean_diff:.1f}")
         return float(peak_idx)
 
-    # ── 人类轨迹库 ──────────────────────────────────────────────────────
+    # 人类轨迹库
 
     def _load_slider_tracks(self) -> list:
         """
@@ -4225,7 +4210,7 @@ class BrowserManager:
         从轨迹库随机选一条，等比缩放 X 轴到 target_dist 后执行拖拽。
         Y 轴保持原始偏移（体现真实的上下抖动），叠加少量随机噪声。
 
-        ★ 针对拼图验证码优化: 终点附近减速更平滑，模拟精确对齐的手感。
+        终点附近减速以提高对齐精度。
         """
         import asyncio, random
 
@@ -4255,7 +4240,7 @@ class BrowserManager:
 
             dt = pt["t"] - prev_t
             wait = dt / 1000.0 * (total_dur_ms / 600.0)
-            # ★ 靠近终点时额外减速（模拟精确对齐时的犹豫/微调）
+            # 靠近终点时减速并微调
             progress = pt["x"] / max_x if max_x > 0 else 1.0
             if progress > 0.85:
                 wait *= 1.3
@@ -4263,7 +4248,7 @@ class BrowserManager:
             await asyncio.sleep(wait)
             prev_t = pt["t"]
 
-        # ★ 到达目标后小幅微调（模拟人类精确对准拼图）
+        # 到达目标后小幅微调（模拟人类精确对准拼图）
         final_x = start_x + target_dist
         final_y = start_y + random.uniform(-0.3, 0.3)
         await page.mouse.move(final_x, final_y)
@@ -4272,7 +4257,7 @@ class BrowserManager:
         await asyncio.sleep(random.uniform(0.05, 0.12))
         await page.mouse.up()
 
-    # ── 验证码通过判断（拼图专用）────────────────────────────────────
+    # 验证码通过判断（拼图专用）
 
     async def _check_puzzle_passed(
         self, page,
@@ -4380,11 +4365,11 @@ class BrowserManager:
 
         return False
 
-    # ── 自动检测验证码容器区域 ────────────────────────────────────────
+    # 自动检测验证码容器区域
 
     async def _auto_detect_captcha_bounds(self, page) -> Optional[Dict]:
         """
-        ★ 新增: 当没有 slider_ref 时，自动扫描页面找到验证码容器。
+        未提供 slider_ref 时自动查找验证码容器。
         通过查找包含 canvas/img + 滑块按钮的容器区域。
         """
         try:
@@ -4439,7 +4424,7 @@ class BrowserManager:
         except Exception:
             return None
 
-    # ── 辅助工具 ────────────────────────────────────────────────────────
+    # 辅助工具
 
     async def _find_handle_in_captcha(self, page, captcha_bounds: dict) -> Optional[dict]:
         """
@@ -4552,7 +4537,7 @@ class BrowserManager:
         except Exception as e:
             print(f"  ⚠️ [_try_refresh_captcha] 失败: {e}")
 
-        # ==================== 关闭浏览器 ====================
+        # 关闭浏览器
 
     async def close(self):
         try:

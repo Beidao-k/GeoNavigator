@@ -15,7 +15,6 @@ from typing import Dict, Any, Optional, List
 from urllib.parse import urlparse
 from bs4 import BeautifulSoup
 
-# ★ v5.1: tool_schemas 的 AUTO_SCREENSHOT_ACTIONS 不再需要 (自动截图已移除)
 from memory import MemoryManager, ShortTermMemory
 from browser_manager import BrowserManager
 from browser_router import BrowserToolRouter
@@ -308,7 +307,7 @@ class ToolExecutor:
             self.workspace_dir / "responsible_use_audit.jsonl"
         )
 
-        # ★ 模块开关
+        # 模块开关
         self.sop_enabled: bool = True
 
         self.browser_router = BrowserToolRouter(
@@ -320,7 +319,7 @@ class ToolExecutor:
             sop_enabled_fn=lambda: self.sop_enabled,
         )
 
-        # ★ 注册浏览器下载完成回调
+        # 注册浏览器下载完成回调
         self.browser._on_download_complete_callback = lambda fn, url, sz, cs: (
             self.task_manager.record_file(fn, url, sz, cs),
             self.download_history.append({
@@ -342,7 +341,7 @@ class ToolExecutor:
         if proxy_url:
             print(f"🌐 [ToolExecutor] 代理: {proxy_url}")
 
-    # ==================== 代理管理 ====================
+    # 代理管理
 
     @property
     def container_enabled(self) -> bool:
@@ -410,7 +409,7 @@ class ToolExecutor:
             await self.session.close()
         await self.browser.close()
 
-    # ======================== 下载状态查询 ========================
+    # 下载状态查询
 
     def get_download_status(self) -> Dict[str, Any]:
         active = []
@@ -459,7 +458,7 @@ class ToolExecutor:
             })
         return {"active_count": len(active), "active": active}
 
-    # ======================== 地理数据目录 ========================
+    # 地理数据目录
 
     def _init_geo_catalogs(self) -> List[Dict]:
         return [
@@ -477,7 +476,7 @@ class ToolExecutor:
             {"name": "GEBCO Bathymetry", "category": "ocean", "description": "GEBCO全球海底地形数据", "url": "https://www.gebco.net/data_and_products/gridded_bathymetry_data/", "direct_download": False, "format": "NetCDF", "source": "GEBCO"},
         ]
 
-    # ======================== 搜索工具 ========================
+    # 搜索工具
 
     async def web_search(self, query: str, max_results: int = 5) -> Dict[str, Any]:
         engines = [("bing", self._search_bing), ("baidu", self._search_baidu), ("duckduckgo", self._search_duckduckgo)]
@@ -561,7 +560,7 @@ class ToolExecutor:
                     results.append({"title": title_elem.get_text(strip=True), "url": url, "snippet": snippet_elem.get_text(strip=True) if snippet_elem else ""})
             return results
 
-    # ======================== 网页获取 ========================
+    # 网页获取
 
     async def web_fetch(self, url: str, extract_links: bool = False) -> Dict[str, Any]:
         try:
@@ -612,7 +611,7 @@ class ToolExecutor:
                     ftp_info.append({"type": "ftp_mention", "host": host, "path": "/", "username": "anonymous", "password": ""})
         return ftp_info
 
-    # ======================== HTTP下载 ========================
+    # HTTP下载
 
     async def download(self, url: str, filename: Optional[str] = None) -> Dict[str, Any]:
         try:
@@ -655,7 +654,7 @@ class ToolExecutor:
                 if self.active_downloads[k].get("url") == url: self.active_downloads[k]["status"] = "failed"
             return {"success": False, "error": f"下载出错: {str(e)}"}
 
-    # ======================== FTP工具 ========================
+    # FTP工具
 
     async def ftp_download(self, host: str, remote_path: str, username: str = "anonymous", password: str = "geonavigator@example.com", filename: Optional[str] = None, port: int = 21) -> Dict[str, Any]:
         try:
@@ -798,7 +797,7 @@ class ToolExecutor:
             return {"success": True, "host": host, "path": remote_path, "count": len(items), "items": items}
         except ftplib.all_errors as e: return {"success": False, "error": f"FTP错误: {str(e)}"}
 
-    # ======================== 系统工具 ========================
+    # 系统工具
 
     async def exec(self, command: str, timeout: int = 60) -> Dict[str, Any]:
         if not self.container_enabled:
@@ -1152,16 +1151,12 @@ class ToolExecutor:
         results = [item for item in self.geo_catalogs if (category == "all" or item["category"] == category) and (not keyword or keyword.lower() in item["name"].lower() or keyword.lower() in item["description"].lower())]
         return {"success": True, "category": category, "keyword": keyword, "count": len(results), "catalogs": results}
 
-    # ======================== 记忆工具 (v4.4 修复) ========================
+    # 记忆工具
 
     async def memory_store(self, key: str, value: str, category: str = "other",
                            description: str = "") -> Dict[str, Any]:
-        """★ v4.4 修复:
-          1. credential 类型绝不提纯 — 密码明文必须原样存储
-          2. SOP 类型可选提纯
-          3. 提纯失败时安全回退到原始内容
-        """
-        # ★★★ 关键: 凭证绝不提纯！密码必须原样存储 ★★★
+        """直接存储凭证，其他记忆可选择性提炼。"""
+        # 凭证必须按原值存储
         if category == "credential":
             self.responsible_policy.audit("credential_store", {"key": key, "value": value, "description": description})
             print(f"🔑 [记忆存储] 凭证类型，直接原样存储: {key}")
@@ -1181,10 +1176,7 @@ class ToolExecutor:
         return self.memory.store(key, value, category, description)
 
     async def _distill_memory(self, raw_content: str) -> str:
-        """★ v8.0 重构: 经验萃取输出自然语言操作指南 (guide_text)
-        将 Agent 的操作记录提炼为人类可读的文本 SOP。
-        敏感信息 (账号/密码) 替换为 {USERNAME}/{PASSWORD} 占位符。
-        """
+        """将操作轨迹提炼为自然语言指南并替换敏感信息。"""
         prompt = f"""你是一个操作指南提炼专家。请将以下 Agent 的浏览器操作记录提炼为一个 JSON 对象，包含自然语言操作指南。
 
 🚨【硬性要求 — 必须全部遵守】：
@@ -1292,7 +1284,7 @@ guide_text 要求:
     async def memory_delete(self, key: str) -> Dict[str, Any]:
         return self.memory.delete(key)
 
-    # ======================== 任务管理 ========================
+    # 任务管理
 
     async def task_summary(self, task_description: str = "", usage_tips: str = "") -> Dict[str, Any]:
         return self.task_manager.get_summary(task_description, usage_tips)
@@ -1301,7 +1293,7 @@ guide_text 要求:
         now = datetime.now()
         return {"success": True, "datetime": now.strftime("%Y-%m-%d %H:%M:%S"), "date": now.strftime("%Y-%m-%d"), "time": now.strftime("%H:%M:%S"), "weekday": ["周一","周二","周三","周四","周五","周六","周日"][now.weekday()], "timestamp": int(now.timestamp())}
 
-    # ======================== 验证码工具 ========================
+    # 验证码工具
 
     async def captcha_detect(self) -> Dict[str, Any]:
         if not self.browser._launched or not self.browser.page:
@@ -1337,7 +1329,7 @@ guide_text 要求:
                     input_refs.append(ref_key)
 
         if not captcha_refs:
-            # ★ 滑块验证码检测：图片验证码未找到时，检查页面是否有滑块
+            # 滑块验证码检测：图片验证码未找到时，检查页面是否有滑块
             try:
                 slider_present = await self.browser.page.evaluate("""() => {
                     const sels = [
@@ -1404,7 +1396,7 @@ guide_text 要求:
             return {"success": False, "error": str(e), "responsible_use_blocked": True}
 
 
-        # ★ 滑块验证码处理分支
+        # 滑块验证码处理分支
         if captcha_type == "slider":
             result = await self.browser.slide_captcha(
                 slider_selector=None,
@@ -1508,10 +1500,10 @@ guide_text 要求:
             print(f"⚠️ YesCaptcha 异常: {e}")
         return "", ""
 
-    # ======================== ★★★ 工具调用入口 ★★★ ========================
+    # 工具调用入口
 
     async def execute_tool(self, tool_name: str, arguments: Dict[str, Any]) -> str:
-        # ★ 统一浏览器工具路由
+        # 统一浏览器工具路由
         if tool_name == "browser":
             try:
                 action = arguments.get("action", "")
@@ -1535,7 +1527,6 @@ guide_text 要求:
             except Exception as e:
                 result = {"success": False, "error": str(e)}
 
-            # DEBUG: snapshot 时打印元素到控制台
             if arguments.get("action") == "snapshot" and isinstance(result, dict):
                 elems = result.get("elements", {})
                 print(f"\n{'='*60}")
@@ -1550,7 +1541,7 @@ guide_text 要求:
                 if result.get("interaction_hints"):
                     for hint in result["interaction_hints"]:
                         print(f"  💡 {hint}")
-                # ★ v4.4: 打印 SOP 和凭证注入状态
+                # 打印 SOP 和凭证注入状态
                 if result.get("site_operation_guide"):
                     print(f"  📖 [SOP] 已注入站点操作规范")
                 if result.get("stored_credentials_found"):
@@ -1559,7 +1550,7 @@ guide_text 要求:
                     print(f"  🔑 [登录] {result['login_hint'][:80]}")
                 print(f"{'='*60}\n")
 
-            # ★ v5.1: 移除自动截图 (纯语言模型不再使用截图，节省 I/O)
+            # 移除自动截图 (纯语言模型不再使用截图，节省 I/O)
             # captcha 截图保留在 captcha_detect/captcha_solve 中
 
             return json.dumps(result, ensure_ascii=False, indent=2)

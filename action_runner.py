@@ -38,7 +38,7 @@ class ActionRunner:
         self.page = page
         self.executed_steps: List[Dict[str, Any]] = []
 
-    # ==================== 公共接口 ====================
+    # 公共接口
 
     async def execute_skill_sequence(
         self,
@@ -87,7 +87,7 @@ class ActionRunner:
             "final_url": final_url,
         }
 
-    # ==================== 步骤分发 ====================
+    # 步骤分发
 
     async def _execute_step(
         self,
@@ -142,7 +142,7 @@ class ActionRunner:
                 reason=error_msg
             )
 
-    # ==================== 动作实现 ====================
+    # 动作实现
 
     async def _do_fill(self, idx, target, value, timeout_ms):
         locator = self._build_locator(target)
@@ -238,7 +238,7 @@ class ActionRunner:
         """
         SOP 序列中的滑块拼图验证码步骤 (Jigsaw Puzzle CAPTCHA)。
 
-        ★ 专门处理拼图类型: 识别缺口位置，精确拖拽拼图块使其与缺口重合。
+        识别拼图缺口并拖动拼图块。
 
         SOP JSON 格式示例:
           {
@@ -300,7 +300,7 @@ class ActionRunner:
             cx = box["x"] + box["width"] / 2
             cy = box["y"] + box["height"] / 2
 
-            # ★ 拼图模式: 尝试用视觉方法检测缺口距离
+            # 拼图模式: 尝试用视觉方法检测缺口距离
             if drag_distance:
                 dist = float(drag_distance)
             else:
@@ -329,12 +329,12 @@ class ActionRunner:
                 )
                 await page.mouse.move(cx + eased, cy + jitter_y)
                 base = 0.016 if (t < 0.2 or t > 0.85) else 0.008
-                # ★ 靠近终点时减速（精确对齐拼图）
+                # 靠近终点时减速（精确对齐拼图）
                 if t > 0.85:
                     base *= 1.5
                 await asyncio.sleep(base + random.uniform(0, 0.006))
 
-            # ★ 终点微调
+            # 终点微调
             final_x = cx + dist
             await page.mouse.move(final_x, cy + random.uniform(-0.3, 0.3))
             await asyncio.sleep(random.uniform(0.04, 0.08))
@@ -376,7 +376,7 @@ class ActionRunner:
 
     async def _detect_puzzle_gap_for_sop(self, page, handle_x: float) -> float:
         """
-        ★ SOP 执行器专用: 简化版拼图缺口检测。
+        检测拼图缺口位置。
         找到 bg 和 piece 的 canvas/img，截图后用 ddddocr 或 OpenCV 检测缺口。
         """
         try:
@@ -476,7 +476,7 @@ class ActionRunner:
             print(f"  ⚠️ [SOP puzzle] 缺口检测失败: {e}")
             return -1.0
 
-    # ==================== Locator 构建 ====================
+    # Locator 构建
 
     def _build_locator(self, target: Dict[str, Any]):
         """
@@ -539,7 +539,7 @@ class ActionRunner:
 
         return locator
 
-    # ==================== 变量替换 ====================
+    # 变量替换
 
     @staticmethod
     def _resolve_variables(text: str, variables: Dict[str, str]) -> str:

@@ -3,7 +3,7 @@ AUTO_SCREENSHOT_ACTIONS = frozenset({
 })
 
 TOOLS_SCHEMA = [
-    # ==================== ★★★ 统一浏览器工具 ★★★ ====================
+    # 统一浏览器工具
     {
         "type": "function",
         "function": {
@@ -230,7 +230,7 @@ TOOLS_SCHEMA = [
             }
         }
     },
-    # ==================== 基础工具 ====================
+    # 基础工具
     {
         "type": "function",
         "function": {
@@ -276,7 +276,7 @@ TOOLS_SCHEMA = [
             }
         }
     },
-    # ==================== FTP工具 ====================
+    # FTP工具
     {
         "type": "function",
         "function": {
@@ -446,7 +446,7 @@ TOOLS_SCHEMA = [
             }
         }
     },
-    # ==================== 记忆系统 ====================
+    # 记忆系统
     {
         "type": "function",
         "function": {
@@ -500,7 +500,7 @@ TOOLS_SCHEMA = [
             }
         }
     },
-    # ==================== 任务管理 ====================
+    # 任务管理
     {
         "type": "function",
         "function": {
@@ -524,7 +524,7 @@ TOOLS_SCHEMA = [
             "parameters": {"type": "object", "properties": {}, "required": []}
         }
     },
-    # ==================== 验证码处理 ====================
+    # 验证码处理
     {
         "type": "function",
         "function": {
